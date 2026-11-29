@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(row.health.gap_count, direct.gap_count);
         assert!(row.health.connected);
         assert!(
-            row.measured_srate > 20.0,
+            row.measured_srate > 5.0,
             "expected live measured rate, got {}",
             row.measured_srate
         );

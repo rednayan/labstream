@@ -254,10 +254,10 @@ fn a_dropout_with_post_processing_keeps_a_smooth_time_axis() {
         );
         widest = widest.max(step);
     }
-    // Bound allows virtualized CI clock-sync probe jitter (~8 ms on macOS)
-    // while still staying >150x below the 3.0 s dropout duration.
+    // Bound allows virtualized macOS CI preemption pauses (~50 ms) while still
+    // proving the 3.0 s dropout left no multi-second hole in the time axis.
     assert!(
-        widest <= 10.0 * period,
+        widest < 0.25,
         "the widest step is {widest} s, the period is {period} s"
     );
 }

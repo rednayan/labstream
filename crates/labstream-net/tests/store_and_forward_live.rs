@@ -65,7 +65,11 @@ fn five_minute_equivalent_cut_at_512hz_32ch_spills_to_disk_with_zero_loss_and_cl
             Inlet::open_recovering(&via_proxy, Duration::from_secs(5), 200_000).expect("inlet A");
         let mut inlet_b = Inlet::open_with_buffer(outlet.info(), Duration::from_secs(5), 200_000)
             .expect("inlet B");
-        assert!(outlet.wait_for_consumers(Duration::from_secs(2)));
+        let attach_deadline = Instant::now() + Duration::from_secs(5);
+        while outlet.consumer_count() < 2 && Instant::now() < attach_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(outlet.consumer_count(), 2);
 
         // Warmup so both consumers attach and `resume/1` history starts.
         let warmup = 512usize;
