@@ -22,30 +22,7 @@ against `target/release/liblsl.so`.
 
 ![Transport Latency: Local IPC and Lossy Wi-Fi](assets/benchmarks/fig1_transport_benchmarks.svg)
 
-## 2. Multi-device hyperscanning (`SyncGroup` vs C++ `liblsl`)
-
-This suite runs 2, 4, and 8 simultaneous asynchronous devices (up to 64
-channels) at `250 Hz`, `1000 Hz`, and `2000 Hz`, plus an 8-device mixed-rate
-configuration (`1000 / 500 / 250 Hz` onto a `500 Hz` grid) and a `1.0 s`
-single-headset dropout at `500 Hz`.
-
-| Scenario | C++ `liblsl` Phase Error | `SyncGroup` Phase Error | `liblsl` CPU / RSS | `SyncGroup` CPU / RSS |
-|---|---:|---:|---:|---:|
-| 2-dev @ 250 Hz (16 ch) | 36.0 deg | **0.0138 deg** | 3.1% / 12.6 MB | **2.3% / 6.1 MB** |
-| 4-dev @ 250 Hz (32 ch) | 40.5 deg | **0.0138 deg** | 4.6% / 20.3 MB | **3.7% / 8.1 MB** |
-| 8-dev @ 250 Hz (64 ch) | 40.6 deg | **0.0138 deg** | 7.5% / 35.4 MB | **6.7% / 12.3 MB** |
-| 8-dev @ 1000 Hz (64 ch) | 22.0 deg | **0.0004 deg** | 9.7% / 105.9 MB | **10.6% / 15.8 MB** |
-| 8-dev @ 2000 Hz (64 ch) | 22.0 deg | **0.0004 deg** | 11.7% / 200.0 MB | **14.7% / 18.9 MB** |
-| 8-dev mixed 1000/500/250 -> 500 Hz | 163.5 deg | **0.0036 deg** | 9.0% / 75.6 MB | **8.1% / 13.3 MB** |
-| 8-dev @ 500 Hz + 1.0 s dev#4 drop | 172.3 deg | **0.3394 deg** | 8.5% / 58.9 MB | **8.0% / 14.8 MB** |
-
-At 8 devices and `2000 Hz` (64 channels), `SyncGroup` holds `0.0004 deg`
-worst-pair phase error and `18.9 MB` RSS versus `22.0 deg` and `200.0 MB` RSS
-on C++ `liblsl`.
-
-![Multi-Device Hyperscanning: Phase Accuracy and Memory Scaling](assets/benchmarks/fig2_hypersync_scaling.svg)
-
-## 3. Live wireless EEG hardware validation over LAN
+## 2. Live wireless EEG hardware validation over LAN
 
 A commercial wireless Bluetooth EEG amplifier (8-channel `float32` ExG at
 `250 Hz` and `1000 Hz`, plus a 13-channel `20 Hz` orientation stream) sent live
@@ -65,7 +42,7 @@ true` on a browser-to-LSL marker round trip.
 
 ![Live Wireless EEG Timestamp Dejittering Over LAN](assets/benchmarks/fig3_live_wireless_dejitter.svg)
 
-## 4. Live physical power-off dropout and recovery
+## 3. Live physical power-off dropout and recovery
 
 During a 25-second `1000 Hz` dual-stream `SyncGroup` capture (`1000 Hz` ExG +
 `20 Hz` orientation), the wireless amplifier powered off for ~8.8 seconds and
