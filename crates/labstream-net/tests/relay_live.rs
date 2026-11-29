@@ -136,11 +136,13 @@ fn cut_after_relay_recovers_with_zero_loss() {
         source.push_chunk_f32(&buf, 500.0 + (to - 1) as f64 / rate);
     };
 
-    // Warmup before the cut.
+    // Warmup before the cut. Wait briefly so the relay finishes registering
+    // the proxied inlet before sample 0 arrives on slower CI runners.
+    std::thread::sleep(Duration::from_millis(50));
     push_block(0, 128);
     let mut got_vals = Vec::new();
     let mut got_ts = Vec::new();
-    let warm_end = Instant::now() + Duration::from_secs(3);
+    let warm_end = Instant::now() + Duration::from_secs(6);
     while got_ts.len() < 128 && Instant::now() < warm_end {
         let rem = 128 - got_ts.len();
         let _ = inlet

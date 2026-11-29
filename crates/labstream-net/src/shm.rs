@@ -467,6 +467,17 @@ mod os {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // Windows returns an existing handle with ERROR_ALREADY_EXISTS (183)
+        // instead of failing like POSIX O_EXCL. Reject collisions explicitly.
+        if io::Error::last_os_error().raw_os_error() == Some(183) {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "shared memory segment already exists",
+            ));
+        }
         let ptr = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len) };
         if ptr.is_null() {
             let err = io::Error::last_os_error();

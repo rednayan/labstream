@@ -251,18 +251,25 @@ pub(crate) fn random_bytes() -> [u8; 16] {
             return out;
         }
     }
-    // A fallback that mixes the clock with the process identifier.
+    // A fallback that mixes the clock, the process identifier, and a monotonic
+    // counter so two calls within the same OS clock tick (for example on
+    // Windows) never return the same bytes.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let p = std::process::id() as u64;
-    let mut x = t ^ (p << 32) ^ 0x9E3779B97F4A7C15;
-    for b in out.iter_mut() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *b = (x & 0xFF) as u8;
+    let mut x = t ^ (p << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+    for chunk in out.chunks_exact_mut(8) {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
     }
     out
 }

@@ -174,6 +174,7 @@ fn the_count_shows_the_samples_of_a_lost_connection() {
     let mut via_proxy = real.clone();
     via_proxy.v4address = "127.0.0.1".to_string();
     via_proxy.v4data_port = proxy.port;
+    via_proxy.v6data_port = 0;
     let mut inlet = Inlet::open_recovering(&via_proxy, Duration::from_secs(5), 100_000)
         .expect("the inlet connects through the proxy");
     assert!(out.wait_for_consumers(Duration::from_secs(5)));
@@ -321,6 +322,7 @@ fn a_gap_shows_at_once_on_a_quiet_stream() {
     let mut via_proxy = real.clone();
     via_proxy.v4address = "127.0.0.1".to_string();
     via_proxy.v4data_port = proxy.port;
+    via_proxy.v6data_port = 0;
     let mut inlet = Inlet::open_recovering(&via_proxy, Duration::from_secs(5), 1000)
         .expect("the inlet connects through the proxy");
     assert!(out.wait_for_consumers(Duration::from_secs(5)));
