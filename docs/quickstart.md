@@ -91,18 +91,44 @@ Or build from source:
 cargo build -p labstream-capi --release
 ```
 
-### Use with `pylsl`
+### Use with `pylsl` and `mne-lsl`
 
-Point `PYLSL_LIB` to the shared library:
+Point `PYLSL_LIB` (for `pylsl`) or `MNE_LSL_LIB` (for `mne-lsl`) to the
+downloaded `labstream` shared library with zero Python code changes:
+
+**Linux / macOS:**
 
 ```sh
-export PYLSL_LIB=/path/to/liblsl.so
-python3 -c "import pylsl; print(pylsl.library_version())"
+export PYLSL_LIB=/path/to/liblsl.so      # or liblsl.dylib on macOS
+export MNE_LSL_LIB=/path/to/liblsl.so
+python3 -c "import pylsl; print(pylsl.library_version(), pylsl.library_info())"
 ```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:PYLSL_LIB = "C:\path\to\lsl.dll"
+$env:MNE_LSL_LIB = "C:\path\to\lsl.dll"
+python -c "import pylsl; print(pylsl.library_version(), pylsl.library_info())"
+```
+
+When both sender and receiver load `labstream`, `shm/1`, `dgram/1`, `comp/1`,
+`seq/1`, and `resume/1` negotiate automatically. Plain `liblsl` peers connect
+with standard LSL 1.10.
 
 ## Command-line tools
 
-Build the `labstream` binary:
+Download a prebuilt `labstream` CLI binary from
+[GitHub Releases](https://github.com/rednayan/labstream/releases) (no Rust
+toolchain required):
+
+| Platform | Release asset |
+|---|---|
+| Linux x86-64 | `labstream-x86_64-linux` |
+| macOS Apple Silicon | `labstream-aarch64-macos` |
+| Windows x86-64 | `labstream-x86_64-windows.exe` |
+
+Or build from source:
 
 ```sh
 cargo build -p labstream-cli --release

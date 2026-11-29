@@ -130,7 +130,7 @@ jobs:
           cargo publish --workspace "${exclude[@]}" --token ${{ steps.auth.outputs.token }}
 
   binaries:
-    name: Build liblsl for ${{ matrix.os }}
+    name: Build liblsl and CLI for ${{ matrix.os }}
     needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
@@ -139,10 +139,13 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: liblsl-x86_64-linux.so
+            cli_asset: labstream-x86_64-linux
           - os: macos-latest
             asset: liblsl-aarch64-macos.dylib
+            cli_asset: labstream-aarch64-macos
           - os: windows-latest
             asset: lsl-x86_64-windows.dll
+            cli_asset: labstream-x86_64-windows.exe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -157,7 +160,7 @@ jobs:
       - name: Build the C library
         shell: bash
         run: cargo build -p labstream-capi --release --message-format=json > build.json
-      - name: Name the file for the platform
+      - name: Name the C library for the platform
         shell: bash
         run: |
           python3 - "${{ matrix.asset }}" <<'EOF'
@@ -176,6 +179,30 @@ jobs:
         with:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+      - name: Build the CLI binary
+        shell: bash
+        run: cargo build -p labstream-cli --release --message-format=json > cli-build.json
+      - name: Name the CLI binary for the platform
+        shell: bash
+        run: |
+          python3 - "${{ matrix.cli_asset }}" <<'EOF'
+          import json, shutil, sys
+          for line in open("cli-build.json"):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "labstream":
+                  exe = m.get("executable")
+                  if exe:
+                      print(f"{exe} -> {sys.argv[1]}")
+                      shutil.copy(exe, sys.argv[1])
+                      raise SystemExit(0)
+          raise SystemExit("cargo reported no executable for labstream-cli")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.cli_asset }}
+          path: ${{ matrix.cli_asset }}
           if-no-files-found: error
 
   release:
@@ -207,8 +234,9 @@ jobs:
           print("\n## Install\n\n```sh\ncargo add labstream\n```\n")
           print("`labstream` is the API for a Rust program. `labstream-core` gives the")
           print("protocol crates for a program that needs a lower level.\n")
-          print("The C library for each platform is below. crates.io carries")
-          print("source and not a binary, so `labstream-capi` is not there.")
+          print("The C library (`liblsl.*`) and CLI binary (`labstream-*`) for each platform")
+          print("are attached below. crates.io carries source and not a binary, so")
+          print("`labstream-capi` is not on crates.io.")
           EOF
 
       - name: Write the release

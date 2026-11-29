@@ -291,8 +291,9 @@ All six jobs must pass.
    gh release view vX.Y.Z -R rednayan/labstream
    ```
 
-   The files are `liblsl-x86_64-linux.so`, `liblsl-aarch64-macos.dylib`, and
-   `lsl-x86_64-windows.dll`.
+   The files are `liblsl-x86_64-linux.so`, `liblsl-aarch64-macos.dylib`,
+   `lsl-x86_64-windows.dll`, `labstream-x86_64-linux`,
+   `labstream-aarch64-macos`, and `labstream-x86_64-windows.exe`.
 
 3. **docs.rs.** docs.rs builds the documentation of each crate some minutes
    after the publish. Open `https://docs.rs/labstream/X.Y.Z` to see it.
