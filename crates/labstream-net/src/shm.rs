@@ -1159,7 +1159,8 @@ impl ShmReader {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.local_closed.load(Ordering::Acquire)
+        self.discard_closed.load(Ordering::Acquire)
+            || self.local_closed.load(Ordering::Acquire)
             || self.header().closed.load(Ordering::Acquire) != 0
     }
 
@@ -1327,14 +1328,17 @@ impl ShmReader {
     /// Wait until at least one sample is available, the segment closes, or
     /// `timeout` elapses.
     fn wait_until(&self, deadline: Instant) -> bool {
+        if self.is_closed() {
+            return false;
+        }
         let hdr = self.header();
         // Brief spin catches tight back-to-back pushes without entering the kernel.
         for _ in 0..32 {
-            if hdr.write_idx.load(Ordering::Acquire) > self.read_idx.load(Ordering::Relaxed) {
-                return true;
-            }
             if self.is_closed() {
                 return false;
+            }
+            if hdr.write_idx.load(Ordering::Acquire) > self.read_idx.load(Ordering::Relaxed) {
+                return true;
             }
             std::hint::spin_loop();
         }
@@ -1448,6 +1452,9 @@ impl ShmReader {
         while self.wait_until(deadline) {
             if let Some(meta) = self.try_pop_into(dst) {
                 return Some(meta);
+            }
+            if self.is_closed() || Instant::now() >= deadline {
+                return None;
             }
         }
         self.try_pop_into(dst)
