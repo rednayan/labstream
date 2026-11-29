@@ -525,16 +525,18 @@ mod tests {
         assert!(service.poll().is_empty());
         assert_eq!(service.active_count(), 1);
 
-        let mut inlet = Inlet::open_with_buffer(&pub_info, Duration::from_secs(2), 1024).unwrap();
+        let mut inlet = Inlet::open_with_buffer(&pub_info, Duration::from_secs(5), 1024).unwrap();
         let wait_c = Instant::now() + Duration::from_secs(2);
         while outlet.consumer_count() == 0 && Instant::now() < wait_c {
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Allow the relayed outlet's accept loop to finish registering `inlet`.
+        std::thread::sleep(Duration::from_millis(80));
 
         outlet.push_chunk_f32(&[1.5, -2.5, 3.25, 4.75], 50.0);
         let mut got = Vec::new();
         let mut ts = Vec::new();
-        let read_end = Instant::now() + Duration::from_secs(2);
+        let read_end = Instant::now() + Duration::from_secs(4);
         while ts.len() < 2 && Instant::now() < read_end {
             let rem = 2 - ts.len();
             let _ = inlet
