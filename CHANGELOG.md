@@ -5,6 +5,36 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+This patch release fixes two reliability bugs found on Windows and live
+wireless EEG hardware, adds automated nightly reliability testing and
+fuzzing, and publishes bare-metal benchmarks against C++ `liblsl`.
+
+### Fixed
+
+- `labstream-net`: enable `DEJITTER | MONOTONIZE` in `SyncGroup::new`'s default
+  `auto_postprocess` alongside `CLOCKSYNC | DRIFT | DEVICE_DELAY`, so bursty
+  wireless and USB arrival timestamps do not trigger false `gap_mask` dropouts.
+- `labstream-net`: mix a monotonic atomic counter with SplitMix64 in
+  `random_bytes()` and reject `ERROR_ALREADY_EXISTS` (183) in Windows
+  `shm::create()`, so parallel outlets created within the same Windows clock
+  tick never collide on `Local\ls-shm-*` shared-memory segments or stream UIDs.
+- Cross-platform test stability on macOS and Windows CI (`clock_live`,
+  `resume_live`, `relay_live`, `store_and_forward_live`, `seq_live`, `top`).
+
+### Added
+
+- Bare-metal benchmark suite (`conformance/bench/`) against pinned C++
+  `sccn/liblsl` (`e651023c`), head-to-head multi-device hyperscanning scaling
+  up to 8 devices at `2000 Hz`, vendor-agnostic live wireless EEG hardware
+  validation, and publication-grade SVG figures in `docs/benchmarks.md`.
+- Four-node Docker Compose Virtual Lab (`conformance/labtest/`), nightly
+  `oracle-interop` and `network-chaos` workflows (`.github/workflows/nightly.yml`),
+  six `cargo-fuzz` targets under `fuzz/`, and Miri/ASan/TSan security workflow
+  (`.github/workflows/security.yml`).
+- MkDocs Material documentation site (`mkdocs.yml`, `.github/workflows/docs.yml`).
+
 ## [0.2.0] - 2026-11-25
 
 This release completes the full labstream feature roadmap (steps 0 to 18) while
@@ -467,7 +497,8 @@ Layer.
 - Protocol 1.00. That version carries every sample in a Boost archive. An
   inlet that asks for 1.00 gets a refusal, not a wrong read.
 
-[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/rednayan/labstream/releases/tag/v0.2.1
 [0.2.0]: https://github.com/rednayan/labstream/releases/tag/v0.2.0
 [0.1.2]: https://github.com/rednayan/labstream/releases/tag/v0.1.2
 [0.1.1]: https://github.com/rednayan/labstream/releases/tag/v0.1.1
