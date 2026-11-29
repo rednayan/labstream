@@ -5,6 +5,29 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-11-29
+
+This patch release fixes a shared-memory reader livelock during connection
+recovery and adds prebuilt `labstream` CLI binaries for Linux, macOS, and
+Windows to GitHub Releases.
+
+### Fixed
+
+- `labstream-net`: check `discard_closed` and `is_closed()` before
+  `write_idx > read_idx` in `ShmReader::wait_until` and `ShmReader::pop_into`
+  so an inlet that cuts during recovery never livelocks while unread samples
+  remain in the shared-memory ring.
+- `labstream-cli`: wait for relayed inlet registration in `relay::tests` to
+  eliminate a macOS CI test race.
+
+### Added
+
+- Prebuilt `labstream` CLI binaries (`labstream-x86_64-linux`,
+  `labstream-aarch64-macos`, `labstream-x86_64-windows.exe`) attached to
+  GitHub Releases alongside `liblsl.{so,dylib,dll}`.
+- One-line `PYLSL_LIB` and `MNE_LSL_LIB` drop-in setup instructions for
+  Linux, macOS, and Windows PowerShell in `docs/quickstart.md`.
+
 ## [0.2.1] - 2026-11-29
 
 This patch release fixes two reliability bugs found on Windows and live
@@ -497,7 +520,8 @@ Layer.
 - Protocol 1.00. That version carries every sample in a Boost archive. An
   inlet that asks for 1.00 gets a refusal, not a wrong read.
 
-[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/rednayan/labstream/releases/tag/v0.2.2
 [0.2.1]: https://github.com/rednayan/labstream/releases/tag/v0.2.1
 [0.2.0]: https://github.com/rednayan/labstream/releases/tag/v0.2.0
 [0.1.2]: https://github.com/rednayan/labstream/releases/tag/v0.1.2
