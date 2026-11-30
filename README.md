@@ -277,6 +277,7 @@ amplifier over a real LAN are in [`docs/benchmarks.md`](docs/benchmarks.md):
 - **Local IPC (`shm/1`):** `2.0 us` p50 vs `592.0 us` on C++ `liblsl` TCP (`64 ch @ 1000 Hz`).
 - **Lossy Wi-Fi (`dgram/1`, 1% loss):** `20.1 ms` p50 / `40.3 ms` p99 vs `36.9 ms` / `74.3 ms` on TCP.
 - **Live wireless EEG over LAN (`1000 Hz` + `20 Hz`):** `0.665x` lossless `comp/1` wire ratio on un-railed saline electrodes (`33.5%` saved), `0` false gaps across 50:1 dual-stream `SyncGroup`, and exact `8.775 s` (`8,775` rows) `gap_mask` isolation across a physical power-off and reconnect.
+- **Overnight live wireless soak (`8.00 h`):** `5,964,230` live samples (`6.63 h` until amp battery depletion, `100%` finite, `0` gaps), flat `7.33 MB` RSS and `23` open FDs (`3.74%` mean CPU), `0.597x` median `comp/1` ratio (`40.3%` saved), and clean survival across `82 min` of post-battery recovery.
 
 ![Transport Latency: Local IPC and Lossy Wi-Fi](docs/assets/benchmarks/fig1_transport_benchmarks.svg)
 

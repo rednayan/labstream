@@ -58,6 +58,26 @@ reconnected:
 
 ![Live Physical Power-Off Dropout Isolation and Recovery](assets/benchmarks/fig4_live_dropout_recovery.svg)
 
+## 4. Overnight live wireless EEG soak test (8 hours)
+
+An 8.00-hour unattended overnight soak (`481` one-minute checkpoints) ran a
+direct `labstream` inlet, a local `comp/1` probe, and a live dual-stream
+`SyncGroup` (`8 ch @ 250 Hz` ExG with 6 electrodes in saline + 2 open, paired
+with `13 ch @ 20 Hz` orientation) across a real LAN:
+
+- **Continuous live streaming (`6.63 h`, until amp battery depleted):**
+  `5,964,230` samples received (`100.00%` finite), `5,963,654` dual-stream
+  `SyncGroup` aligned rows, `0` gaps, `3.74%` mean CPU, flat `7.33 MB` RSS,
+  and flat `23` open file descriptors.
+- **Lossless wire compression (`comp/1`):** `0.5973x` median ratio (`40.3%`
+  wire reduction across 6.63 hours).
+- **Cross-PC clock drift:** `+0.00 ms` to `+392.02 ms` (`~16.4 ppm`) tracked
+  continuously with no jumps.
+- **Post-battery survival (`82 min`):** zero crash, zero hang, bounded RAM
+  (`8.76 MB` max) and file descriptors (`23–55`), clean exit at `8.00 h`.
+
+![Overnight Live Wireless EEG Soak Test (8 Hours Over LAN)](assets/benchmarks/fig5_8hr_soak.svg)
+
 ## Reproduce locally
 
 Build `labstream-capi` in release mode, then run the suites from the repository
@@ -68,5 +88,6 @@ cargo build --release -p labstream-capi
 python3 conformance/bench/run_bench.py
 python3 conformance/bench/hypersync_bench.py
 python3 conformance/bench/live_eeg_check.py --type EEG --secs 15
+python3 conformance/bench/run_soak.py --hours 8 --interval 60
 python3 conformance/bench/plot_results.py
 ```
