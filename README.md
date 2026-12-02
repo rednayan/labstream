@@ -205,6 +205,36 @@ pylsl reads the path of the library from the environment:
 export PYLSL_LIB=/path/to/liblsl.so
 ```
 
+## Install the CLI (`labstream`)
+
+The standalone CLI provides `doctor`, `top`, `play`, `relay` (including the
+WebSocket bridge for the [live browser viewer](https://phasicapp.com/labstream/live)),
+and `calibrate`.
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://phasicapp.com/install.ps1 | iex
+```
+
+**Linux (x86-64) / macOS (Apple silicon):**
+
+```sh
+curl -fsSL https://phasicapp.com/install.sh | sh
+```
+
+To uninstall later (removes the binary and PATH entry):
+
+```powershell
+# Windows (PowerShell)
+irm https://phasicapp.com/uninstall.ps1 | iex
+```
+
+```sh
+# Linux / macOS
+curl -fsSL https://phasicapp.com/uninstall.sh | sh
+```
+
 ## Build and test
 
 ```sh
