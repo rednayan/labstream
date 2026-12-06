@@ -5,6 +5,33 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-06
+
+This patch release builds the prebuilt Linux binaries on `ubuntu-22.04` for a
+glibc 2.35 baseline. It also updates documentation and benchmark artifacts,
+with no changes to Rust crate source code.
+
+### Changed
+
+- `.github/workflows/release.yml`: build Linux release artifacts
+  (`liblsl-x86_64-linux.so` and `labstream-x86_64-linux`) on `ubuntu-22.04` for
+  a glibc 2.35 baseline.
+
+### Added
+
+- `README.md`: one-line CLI install and uninstall commands (`install.sh`,
+  `install.ps1`, `uninstall.sh`, `uninstall.ps1`) and a link to the live
+  browser viewer.
+- `conformance/bench/`: 8-hour live wireless EEG soak harness
+  (`live_soak_worker.c`, `run_soak.py`), overnight LAN results in
+  `docs/benchmarks.md`, and `docs/assets/benchmarks/fig5_8hr_soak.svg`.
+
+### Removed
+
+- Synthetic multi-device hyperscanning plot
+  (`docs/assets/benchmarks/fig2_hypersync_scaling.svg`) and its references in
+  `README.md` and `docs/benchmarks.md` until real multi-amp tests complete.
+
 ## [0.2.2] - 2026-11-29
 
 This patch release fixes a shared-memory reader livelock during connection
@@ -520,7 +547,8 @@ Layer.
 - Protocol 1.00. That version carries every sample in a Boost archive. An
   inlet that asks for 1.00 gets a refusal, not a wrong read.
 
-[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/rednayan/labstream/releases/tag/v0.2.3
 [0.2.2]: https://github.com/rednayan/labstream/releases/tag/v0.2.2
 [0.2.1]: https://github.com/rednayan/labstream/releases/tag/v0.2.1
 [0.2.0]: https://github.com/rednayan/labstream/releases/tag/v0.2.0
