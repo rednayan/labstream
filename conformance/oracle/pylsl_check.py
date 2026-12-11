@@ -147,6 +147,39 @@ def _chunks():
     """
 
 
+@check("string_chunks")
+def _string_chunks():
+    """
+    import time, pylsl
+    info = pylsl.StreamInfo("PyStrChunk", "Markers", 1, 0.0, "string", "pystrchunk_src")
+    out = pylsl.StreamOutlet(info)
+    time.sleep(0.5)
+    found = pylsl.resolve_byprop("name", "PyStrChunk", 1, 10)
+    assert found, "the stream was not resolved"
+    inlet = pylsl.StreamInlet(found[0])
+    inlet.open_stream(5.0)
+    assert out.wait_for_consumers(5.0), "outlet did not see consumer"
+    out.push_sample(["M1"])
+    out.push_sample(["M2"])
+    deadline = time.time() + 2.0
+    while inlet.samples_available() < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    v1, t1 = inlet.pull_chunk(2.0)
+    assert v1 == [["M1"], ["M2"]], v1
+    assert len(t1) == 2, t1
+    out.push_sample(["M3"])
+    deadline = time.time() + 2.0
+    while inlet.samples_available() < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    v2, t2 = inlet.pull_chunk(2.0)
+    assert v2 == [["M3"]], v2
+    assert len(t2) == 1, t2
+    v3, t3 = inlet.pull_chunk(0.0)
+    assert v3 == [] and t3 == [], (v3, t3)
+    print("PASS string chunk buffer stays safe across shrinking and empty pulls")
+    """
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", required=True, help="the liblsl.so to load")

@@ -2261,6 +2261,11 @@ pub unsafe extern "C" fn lsl_pull_sample_str(
         return 0.0;
     }
     let cap = buffer_elements.max(0) as usize;
+    // Clear every slot first. In liblsl, `src/lsl_inlet_c.cpp:131-140`
+    // overwrites every channel slot.
+    for k in 0..cap {
+        *buffer.add(k) = std::ptr::null_mut();
+    }
     pull_typed(
         inlet,
         timeout,
@@ -2459,53 +2464,58 @@ macro_rules! pull_chunk_numeric {
     };
 }
 
-macro_rules! pull_chunk {
-    ($name:ident, $ty:ty, $pat:pat => $expr:expr) => {
-        /// Read several samples.
-        ///
-        /// # Safety
-        /// The handle must have come from this library, and both buffers must
-        /// hold the number of elements that the arguments name.
-        #[no_mangle]
-        pub unsafe extern "C" fn $name(
-            inlet: lsl_inlet,
-            data: *mut $ty,
-            stamps: *mut c_double,
-            data_elements: u64,
-            stamp_elements: u64,
-            timeout: c_double,
-            ec: *mut i32,
-        ) -> u64 {
-            if data.is_null() {
-                if !ec.is_null() {
-                    *ec = LSL_ARGUMENT_ERROR;
-                }
-                return 0;
-            }
-            pull_chunk_typed(
-                inlet,
-                data_elements,
-                stamp_elements,
-                stamps,
-                timeout,
-                ec,
-                |k, v| {
-                    if let $pat = v {
-                        *data.add(k) = $expr;
-                    }
-                },
-            )
-        }
-    };
-}
-
 pull_chunk_numeric!(lsl_pull_chunk_f, f32, Format::Float32);
 pull_chunk_numeric!(lsl_pull_chunk_d, f64, Format::Double64);
 pull_chunk_numeric!(lsl_pull_chunk_i, i32, Format::Int32);
 pull_chunk_numeric!(lsl_pull_chunk_s, i16, Format::Int16);
 pull_chunk_numeric!(lsl_pull_chunk_c, c_char, Format::Int8);
 pull_chunk_numeric!(lsl_pull_chunk_l, i64, Format::Int64);
-pull_chunk!(lsl_pull_chunk_str, *mut c_char, Value::Str(b) => out_bytes(b));
+
+/// Read several samples of strings.
+///
+/// The library allocates each returned string, and the caller frees it with
+/// `lsl_destroy_string`. Every slot in `data` up to `data_elements` starts as
+/// null. Callers such as `pylsl` reuse one pointer array across calls and pass
+/// every non-null slot to `lsl_destroy_string`. In liblsl,
+/// `src/lsl_inlet_c.cpp:234-243` overwrites every slot in `data_buffer`. A null
+/// tail prevents a double free on reused buffers.
+///
+/// # Safety
+/// The handle must come from this library, and both buffers must hold the
+/// number of elements that the arguments name.
+#[no_mangle]
+pub unsafe extern "C" fn lsl_pull_chunk_str(
+    inlet: lsl_inlet,
+    data: *mut *mut c_char,
+    stamps: *mut c_double,
+    data_elements: u64,
+    stamp_elements: u64,
+    timeout: c_double,
+    ec: *mut i32,
+) -> u64 {
+    if data.is_null() {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
+        }
+        return 0;
+    }
+    for k in 0..data_elements as usize {
+        *data.add(k) = std::ptr::null_mut();
+    }
+    pull_chunk_typed(
+        inlet,
+        data_elements,
+        stamp_elements,
+        stamps,
+        timeout,
+        ec,
+        |k, v| {
+            if let Value::Str(b) = v {
+                *data.add(k) = out_bytes(b);
+            }
+        },
+    )
+}
 
 /// Read several samples of strings, each with its own length.
 ///
@@ -2533,6 +2543,13 @@ pub unsafe extern "C" fn lsl_pull_chunk_buf(
             *ec = LSL_ARGUMENT_ERROR;
         }
         return 0;
+    }
+    // Clear every slot first. In liblsl, `src/lsl_inlet_c.cpp:263-273`
+    // overwrites every slot in `data_buffer` and `lengths_buffer`. A null
+    // tail prevents a double free on reused buffers.
+    for k in 0..data_elements as usize {
+        *data.add(k) = std::ptr::null_mut();
+        *lengths.add(k) = 0;
     }
     pull_chunk_typed(
         inlet,
@@ -3106,6 +3123,12 @@ pub unsafe extern "C" fn lsl_pull_sample_buf(
         return 0.0;
     }
     let room = buffer_elements.max(0) as usize;
+    // Clear every slot first. In liblsl, `src/lsl_inlet_c.cpp:157-166`
+    // overwrites every channel slot.
+    for k in 0..room {
+        *buffer.add(k) = std::ptr::null_mut();
+        *buffer_lengths.add(k) = 0;
+    }
     pull_typed(
         inlet,
         timeout,
@@ -4540,6 +4563,281 @@ mod tests {
                 cstr(lsl_library_info()),
                 concat!("labstream ", env!("CARGO_PKG_VERSION"), " (protocol 1.10)")
             );
+        }
+    }
+
+    #[test]
+    fn pull_chunk_str_nulls_unused_slots_on_reused_buffer() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiStrChunk0\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capistrchunk0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            if outlet.is_null() {
+                eprintln!("no local network; skipping");
+                lsl_destroy_streaminfo(info);
+                return;
+            }
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 1);
+            let mut ec = 0;
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let mut data = [std::ptr::null_mut::<c_char>(); 8];
+            let mut stamps = [0.0f64; 8];
+
+            let m1 = b"M1\0".as_ptr() as *const c_char;
+            let m2 = b"M2\0".as_ptr() as *const c_char;
+            lsl_push_sample_str(outlet, &m1);
+            lsl_push_sample_str(outlet, &m2);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while lsl_samples_available(inlet) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let n1 = lsl_pull_chunk_str(
+                inlet,
+                data.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                data.len() as u64,
+                stamps.len() as u64,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n1, 2);
+            assert_eq!(cstr(data[0]), "M1");
+            assert_eq!(cstr(data[1]), "M2");
+            for slot in &data[2..] {
+                assert!(slot.is_null());
+            }
+            // Free every non-null slot without a clear step, as pylsl does.
+            for &slot in &data {
+                if !slot.is_null() {
+                    lsl_destroy_string(slot);
+                }
+            }
+
+            let m3 = b"M3\0".as_ptr() as *const c_char;
+            lsl_push_sample_str(outlet, &m3);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while lsl_samples_available(inlet) < 1 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let n2 = lsl_pull_chunk_str(
+                inlet,
+                data.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                data.len() as u64,
+                stamps.len() as u64,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n2, 1);
+            assert_eq!(cstr(data[0]), "M3");
+            for slot in &data[1..] {
+                assert!(slot.is_null());
+            }
+            for &slot in &data {
+                if !slot.is_null() {
+                    lsl_destroy_string(slot);
+                }
+            }
+
+            let n3 = lsl_pull_chunk_str(
+                inlet,
+                data.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                data.len() as u64,
+                stamps.len() as u64,
+                0.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n3, 0);
+            for slot in &data {
+                assert!(slot.is_null());
+            }
+            for &slot in &data {
+                if !slot.is_null() {
+                    lsl_destroy_string(slot);
+                }
+            }
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn pull_chunk_buf_nulls_unused_slots_on_reused_buffer() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiBufChunk0\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capibufchunk0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            if outlet.is_null() {
+                eprintln!("no local network; skipping");
+                lsl_destroy_streaminfo(info);
+                return;
+            }
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 1);
+            let mut ec = 0;
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let mut data = [std::ptr::null_mut::<c_char>(); 8];
+            let mut lengths = [0u32; 8];
+            let mut stamps = [0.0f64; 8];
+
+            let s1 = b"A\0".as_ptr() as *const c_char;
+            let s2 = b"BC\0".as_ptr() as *const c_char;
+            lsl_push_sample_str(outlet, &s1);
+            lsl_push_sample_str(outlet, &s2);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while lsl_samples_available(inlet) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let n1 = lsl_pull_chunk_buf(
+                inlet,
+                data.as_mut_ptr(),
+                lengths.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                data.len() as u64,
+                stamps.len() as u64,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n1, 2);
+            assert_eq!(lengths[0], 1);
+            assert_eq!(lengths[1], 2);
+            assert_eq!(
+                std::slice::from_raw_parts(data[0] as *const u8, lengths[0] as usize),
+                b"A"
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(data[1] as *const u8, lengths[1] as usize),
+                b"BC"
+            );
+            for k in 2..data.len() {
+                assert!(data[k].is_null());
+                assert_eq!(lengths[k], 0);
+            }
+            for &slot in &data {
+                if !slot.is_null() {
+                    lsl_destroy_string(slot);
+                }
+            }
+
+            let n2 = lsl_pull_chunk_buf(
+                inlet,
+                data.as_mut_ptr(),
+                lengths.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                data.len() as u64,
+                stamps.len() as u64,
+                0.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n2, 0);
+            for k in 0..data.len() {
+                assert!(data[k].is_null());
+                assert_eq!(lengths[k], 0);
+            }
+            for &slot in &data {
+                if !slot.is_null() {
+                    lsl_destroy_string(slot);
+                }
+            }
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn pull_sample_str_and_buf_null_slots_on_timeout() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiStrSample0\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capistrsample0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            if outlet.is_null() {
+                eprintln!("no local network; skipping");
+                lsl_destroy_streaminfo(info);
+                return;
+            }
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 1);
+            let mut ec = 0;
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let mut buf = [std::ptr::null_mut::<c_char>(); 1];
+            let s1 = b"S1\0".as_ptr() as *const c_char;
+            lsl_push_sample_str(outlet, &s1);
+            let ts1 = lsl_pull_sample_str(inlet, buf.as_mut_ptr(), 1, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert!(ts1 > 0.0);
+            assert_eq!(cstr(buf[0]), "S1");
+            lsl_destroy_string(buf[0]);
+
+            let ts2 = lsl_pull_sample_str(inlet, buf.as_mut_ptr(), 1, 0.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(ts2, 0.0);
+            assert!(buf[0].is_null());
+
+            let mut lens = [0u32; 1];
+            let s2 = b"S2\0".as_ptr() as *const c_char;
+            lsl_push_sample_str(outlet, &s2);
+            let ts3 =
+                lsl_pull_sample_buf(inlet, buf.as_mut_ptr(), lens.as_mut_ptr(), 1, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert!(ts3 > 0.0);
+            assert_eq!(lens[0], 2);
+            assert_eq!(
+                std::slice::from_raw_parts(buf[0] as *const u8, lens[0] as usize),
+                b"S2"
+            );
+            lsl_destroy_string(buf[0]);
+
+            let ts4 =
+                lsl_pull_sample_buf(inlet, buf.as_mut_ptr(), lens.as_mut_ptr(), 1, 0.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(ts4, 0.0);
+            assert!(buf[0].is_null());
+            assert_eq!(lens[0], 0);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
         }
     }
 }
