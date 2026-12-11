@@ -5,6 +5,29 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `labstream-capi`: `lsl_library_info` now returns
+  `labstream <version> (protocol 1.10)` in place of
+  `lsl-rust 0.0.0 (protocol 1.10)`.
+
+### Added
+
+- `crates/labstream-capi/include/labstream.h`: standalone C99 and C++17 header
+  that declares all 33 `labstream_*` extension functions, structs, handles, and
+  constants, attached to GitHub Releases.
+
+### Changed
+
+- `.github/workflows/release.yml`: rename prebuilt drop-in shared libraries to
+  uniform `labstream-lsl-*` names (`labstream-lsl-x86_64-linux.so`,
+  `labstream-lsl-aarch64-macos.dylib`, `labstream-lsl-x86_64-windows.dll`),
+  attach `labstream.h`, and add terminal CLI and drop-in library install
+  instructions to GitHub Release notes.
+- `README.md`, `docs/index.md`, `docs/quickstart.md`, and `docs/releasing.md`:
+  place the terminal CLI install guide and drop-in `labstream-lsl-*` library
+  instructions at the top of each onboarding page.
+
 ## [0.2.3] - 2026-12-06
 
 This patch release builds the prebuilt Linux binaries on `ubuntu-22.04` for a

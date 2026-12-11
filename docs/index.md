@@ -9,6 +9,33 @@ When two `labstream` peers connect, they negotiate optional protocol extensions
 inside the standard LSL handshake. A `liblsl` peer ignores those headers and
 receives plain LSL 1.10.
 
+## Quick install
+
+**Terminal CLI (`labstream`):**
+
+```powershell
+# Windows (PowerShell)
+irm https://phasicapp.com/install.ps1 | iex
+```
+
+```sh
+# Linux (x86-64) / macOS (Apple silicon)
+curl -fsSL https://phasicapp.com/install.sh | sh
+```
+
+**Drop-in `liblsl` shared library (C, C++, Python):** download
+`labstream-lsl-x86_64-linux.so`, `labstream-lsl-aarch64-macos.dylib`, or
+`labstream-lsl-x86_64-windows.dll` (and `labstream.h` for the 33 `labstream_*`
+C extensions) from
+[GitHub Releases](https://github.com/rednayan/labstream/releases). Read
+[Quickstart](quickstart.md) for `PYLSL_LIB`, `MNE_LSL_LIB`, and C/C++ setup.
+
+**Rust library:**
+
+```sh
+cargo add labstream
+```
+
 ## Measured status (v0.2.0)
 
 Every conformance claim below comes from the oracle workbench in `conformance/`
@@ -49,7 +76,7 @@ opens sockets, files, or shared memory.
 | `labstream-proto` | Handshake, discovery, time sync, extensions (no I/O) | Yes |
 | `labstream-time` | Bit-exact post-processor, drift model, sinc aligner (no I/O) | Yes |
 | `labstream-net` | Sockets, outlet, inlet, resolver, `shm/1`, `enc/1`, `ws`, `doctor` | Yes |
-| `labstream-capi` | C ABI shared library (`liblsl.so`, `liblsl.dylib`, `lsl.dll`) | GitHub Releases |
+| `labstream-capi` | C ABI shared library (`liblsl.so`, `liblsl.dylib`, `lsl.dll`) and `labstream.h` | GitHub Releases |
 | `labstream-cli` | `labstream` CLI (`doctor`, `top`, `play`, `relay`, `calibrate`) | Source / Binary |
 | `labstream-wasm` | `wasm32-unknown-unknown` wire decoder (27 KB) | Source / WASM |
 

@@ -70,7 +70,8 @@ each consumer reports `fill = 0`, `capacity = 0`, and `dropped = 0`.
 
 ### C API layout
 
-All four C functions live in `labstream-capi`:
+All four C functions live in `labstream-capi`. `crates/labstream-capi/include/labstream.h`
+declares these functions and structs for C and C++.
 
 | Function | Behavior |
 |---|---|

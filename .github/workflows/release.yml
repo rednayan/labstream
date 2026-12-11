@@ -138,13 +138,13 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-            asset: liblsl-x86_64-linux.so
+            asset: labstream-lsl-x86_64-linux.so
             cli_asset: labstream-x86_64-linux
           - os: macos-latest
-            asset: liblsl-aarch64-macos.dylib
+            asset: labstream-lsl-aarch64-macos.dylib
             cli_asset: labstream-aarch64-macos
           - os: windows-latest
-            asset: lsl-x86_64-windows.dll
+            asset: labstream-lsl-x86_64-windows.dll
             cli_asset: labstream-x86_64-windows.exe
     steps:
       - uses: actions/checkout@v4
@@ -219,6 +219,9 @@ jobs:
           path: assets
           merge-multiple: true
 
+      - name: Include the C extension header
+        run: cp crates/labstream-capi/include/labstream.h assets/labstream.h
+
       # The notes are the section of CHANGELOG.md for this version. One text
       # then holds the release, and no person writes it twice.
       - name: Take the notes from the changelog
@@ -231,12 +234,61 @@ jobs:
           body = text[start:].split("\n", 1)[1]
           end = re.search(r"^## \[", body, re.M)
           print((body[: end.start()] if end else body).strip())
-          print("\n## Install\n\n```sh\ncargo add labstream\n```\n")
-          print("`labstream` is the API for a Rust program. `labstream-core` gives the")
-          print("protocol crates for a program that needs a lower level.\n")
-          print("The C library (`liblsl.*`) and CLI binary (`labstream-*`) for each platform")
-          print("are attached below. crates.io carries source and not a binary, so")
-          print("`labstream-capi` is not on crates.io.")
+          print()
+          print("""
+          ## Install
+
+          ### CLI (`labstream`) — terminal install
+
+          Run the install script in your terminal. Do not download the raw `labstream-*` binaries below by hand. The scripts fetch the binary for your platform and add `labstream` to `PATH`.
+
+          **Windows (PowerShell):**
+
+          ```powershell
+          irm https://phasicapp.com/install.ps1 | iex
+          ```
+
+          **Linux (x86-64) / macOS (Apple silicon):**
+
+          ```sh
+          curl -fsSL https://phasicapp.com/install.sh | sh
+          ```
+
+          ### C, C++, and Python drop-in library
+
+          Each `labstream-lsl-*` file below is the `labstream` shared library (`labstream-capi`). It exports all 165 standard `liblsl` C symbols and all 33 `labstream_*` extensions. There is no separate `labstream.dll` or `liblabstream.so`.
+
+          | Platform | Release asset | Drop-in filename |
+          |---|---|---|
+          | Linux, x86-64 | `labstream-lsl-x86_64-linux.so` | `liblsl.so` |
+          | macOS, Apple silicon | `labstream-lsl-aarch64-macos.dylib` | `liblsl.dylib` |
+          | Windows, x86-64 | `labstream-lsl-x86_64-windows.dll` | `lsl.dll` |
+          | C / C++ extensions header | `labstream.h` | `labstream.h` |
+
+          For Python (`pylsl` or `mne-lsl`), point `PYLSL_LIB` or `MNE_LSL_LIB` to the file:
+
+          ```sh
+          # Linux / macOS
+          export PYLSL_LIB=/path/to/labstream-lsl-x86_64-linux.so
+          export MNE_LSL_LIB=/path/to/labstream-lsl-x86_64-linux.so
+          ```
+
+          ```powershell
+          # Windows (PowerShell)
+          $env:PYLSL_LIB = "C:\\path\\to\\labstream-lsl-x86_64-windows.dll"
+          $env:MNE_LSL_LIB = "C:\\path\\to\\labstream-lsl-x86_64-windows.dll"
+          ```
+
+          For a prebuilt C or C++ application such as LabRecorder, rename the file to the drop-in filename in the table. Include `labstream.h` to call the 33 `labstream_*` C extensions.
+
+          ### Rust library
+
+          ```sh
+          cargo add labstream
+          ```
+
+          `labstream` is the API for a Rust program. `labstream-core` gives the protocol crates for a program that needs a lower level.
+          """.strip())
           EOF
 
       - name: Write the release

@@ -1,7 +1,117 @@
 # Quickstart
 
-This page shows how to install and run `labstream` from Rust, C, C++, Python,
-the command line, and a web browser.
+This page shows how to install and run `labstream` from the terminal, C, C++,
+Python, Rust, and a web browser.
+
+## Command-line tools (terminal install)
+
+Install the standalone `labstream` CLI (`doctor`, `top`, `play`, `relay`, and
+`calibrate`) with no Rust toolchain. The install script fetches the release
+binary for your platform and adds `labstream` to `PATH`.
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://phasicapp.com/install.ps1 | iex
+```
+
+**Linux (x86-64) / macOS (Apple silicon):**
+
+```sh
+curl -fsSL https://phasicapp.com/install.sh | sh
+```
+
+To remove the binary and its `PATH` entry:
+
+```powershell
+# Windows (PowerShell)
+irm https://phasicapp.com/uninstall.ps1 | iex
+```
+
+```sh
+# Linux / macOS
+curl -fsSL https://phasicapp.com/uninstall.sh | sh
+```
+
+To build from source instead:
+
+```sh
+cargo build -p labstream-cli --release
+```
+
+Common commands (full flags in [Command-Line Tools](tools.md)):
+
+```sh
+labstream doctor --peer 192.168.1.50          # diagnose multicast, broadcast, UDP, and TCP
+labstream top                                 # live terminal monitor of active LSL streams
+labstream play recording.xdf --loop           # replay an XDF 1.0 file as live LSL streams
+labstream relay --disk-mb 512                 # wrap legacy liblsl outlets with resume/1 + disk spool
+labstream calibrate --target EEG --reference Trig  # measure fixed hardware delay
+```
+
+## C, C++, and Python (`liblsl` drop-in)
+
+Download the prebuilt shared library for your platform from
+[GitHub Releases](https://github.com/rednayan/labstream/releases). Each
+`labstream-lsl-*` file is the `labstream` C library (`labstream-capi`). It
+exports all 165 standard `liblsl` C symbols and all 33 `labstream_*`
+extensions. There is no separate `labstream.dll` or `liblabstream.so`.
+
+| Platform | Release asset | Drop-in filename |
+|---|---|---|
+| Linux x86-64 | `labstream-lsl-x86_64-linux.so` | `liblsl.so` |
+| macOS Apple Silicon | `labstream-lsl-aarch64-macos.dylib` | `liblsl.dylib` |
+| Windows x86-64 | `labstream-lsl-x86_64-windows.dll` | `lsl.dll` |
+| C / C++ extensions header | `labstream.h` | `labstream.h` |
+
+Or build from source:
+
+```sh
+cargo build -p labstream-capi --release
+```
+
+### Use with `pylsl` and `mne-lsl`
+
+Point `PYLSL_LIB` (for `pylsl`) or `MNE_LSL_LIB` (for `mne-lsl`) to the
+downloaded shared library with zero Python code changes:
+
+**Linux / macOS:**
+
+```sh
+export PYLSL_LIB=/path/to/labstream-lsl-x86_64-linux.so   # or .dylib on macOS
+export MNE_LSL_LIB=/path/to/labstream-lsl-x86_64-linux.so
+python3 -c "import pylsl; print(pylsl.library_version(), pylsl.library_info())"
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:PYLSL_LIB = "C:\path\to\labstream-lsl-x86_64-windows.dll"
+$env:MNE_LSL_LIB = "C:\path\to\labstream-lsl-x86_64-windows.dll"
+python -c "import pylsl; print(pylsl.library_version(), pylsl.library_info())"
+```
+
+For a prebuilt C or C++ application such as LabRecorder, rename the file to the
+drop-in filename in the table (`liblsl.so`, `liblsl.dylib`, or `lsl.dll`).
+
+When both sender and receiver load `labstream`, `shm/1`, `dgram/1`, `comp/1`,
+`seq/1`, and `resume/1` negotiate automatically. Plain `liblsl` peers connect
+with standard LSL 1.10.
+
+### Call `labstream_*` extensions from C or C++
+
+Include `labstream.h` (`crates/labstream-capi/include/labstream.h`, also
+attached to each GitHub Release) standalone or together with `lsl_c.h`:
+
+```c
+#include <lsl_c.h>
+#include "labstream.h"
+
+struct labstream_inlet_health health;
+if (labstream_inlet_health(inlet, &health) == LSL_NO_ERROR) {
+    /* Read health.latency, health.lost, health.resent, health.on_udp. */
+}
+```
 
 ## Rust
 
@@ -72,76 +182,6 @@ for sample in &out {
         println!("t={:.6} values={:?}", sample.timestamp, sample.values);
     }
 }
-```
-
-## C, C++, and Python (`liblsl` drop-in)
-
-Download the prebuilt shared library for your platform from
-[GitHub Releases](https://github.com/rednayan/labstream/releases):
-
-| Platform | Release asset | Expected runtime filename |
-|---|---|---|
-| Linux x86-64 | `liblsl-x86_64-linux.so` | `liblsl.so` |
-| macOS Apple Silicon | `liblsl-aarch64-macos.dylib` | `liblsl.dylib` |
-| Windows x86-64 | `lsl-x86_64-windows.dll` | `lsl.dll` |
-
-Or build from source:
-
-```sh
-cargo build -p labstream-capi --release
-```
-
-### Use with `pylsl` and `mne-lsl`
-
-Point `PYLSL_LIB` (for `pylsl`) or `MNE_LSL_LIB` (for `mne-lsl`) to the
-downloaded `labstream` shared library with zero Python code changes:
-
-**Linux / macOS:**
-
-```sh
-export PYLSL_LIB=/path/to/liblsl.so      # or liblsl.dylib on macOS
-export MNE_LSL_LIB=/path/to/liblsl.so
-python3 -c "import pylsl; print(pylsl.library_version(), pylsl.library_info())"
-```
-
-**Windows (PowerShell):**
-
-```powershell
-$env:PYLSL_LIB = "C:\path\to\lsl.dll"
-$env:MNE_LSL_LIB = "C:\path\to\lsl.dll"
-python -c "import pylsl; print(pylsl.library_version(), pylsl.library_info())"
-```
-
-When both sender and receiver load `labstream`, `shm/1`, `dgram/1`, `comp/1`,
-`seq/1`, and `resume/1` negotiate automatically. Plain `liblsl` peers connect
-with standard LSL 1.10.
-
-## Command-line tools
-
-Download a prebuilt `labstream` CLI binary from
-[GitHub Releases](https://github.com/rednayan/labstream/releases) (no Rust
-toolchain required):
-
-| Platform | Release asset |
-|---|---|
-| Linux x86-64 | `labstream-x86_64-linux` |
-| macOS Apple Silicon | `labstream-aarch64-macos` |
-| Windows x86-64 | `labstream-x86_64-windows.exe` |
-
-Or build from source:
-
-```sh
-cargo build -p labstream-cli --release
-```
-
-Common commands (full flags in [Command-Line Tools](tools.md)):
-
-```sh
-labstream doctor --peer 192.168.1.50          # diagnose multicast, broadcast, UDP, and TCP
-labstream top                                 # live terminal monitor of active LSL streams
-labstream play recording.xdf --loop           # replay an XDF 1.0 file as live LSL streams
-labstream relay --disk-mb 512                 # wrap legacy liblsl outlets with resume/1 + disk spool
-labstream calibrate --target EEG --reference Trig  # measure fixed hardware delay
 ```
 
 ## Browser viewer (WebSocket + WebAssembly)

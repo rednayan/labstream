@@ -400,7 +400,11 @@ pub extern "C" fn lsl_library_version() -> i32 {
 /// A line of text describing this build.
 #[no_mangle]
 pub extern "C" fn lsl_library_info() -> *const c_char {
-    static_string("lsl-rust 0.0.0 (protocol 1.10)")
+    static_string(concat!(
+        "labstream ",
+        env!("CARGO_PKG_VERSION"),
+        " (protocol 1.10)"
+    ))
 }
 
 /// The clock that timestamps use. SPEC.md 3.0.
@@ -4472,6 +4476,70 @@ mod tests {
             lsl_destroy_streaminfo(pub_info);
             lsl_destroy_outlet(outlet);
             lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn header_declares_all_labstream_extensions() {
+        let header = include_str!("../include/labstream.h");
+        let functions = [
+            "labstream_create_inlet_selected(",
+            "labstream_samples_lost(",
+            "labstream_samples_resent(",
+            "labstream_inlet_health(",
+            "labstream_inlet_gaps(",
+            "labstream_inlet_take_gaps(",
+            "labstream_outlet_consumers(",
+            "labstream_outlet_history_ram_bytes(",
+            "labstream_outlet_history_disk_bytes(",
+            "labstream_inlet_on_shm(",
+            "labstream_inlet_compressed(",
+            "labstream_inlet_compression_ratio(",
+            "labstream_inlet_clock_drift(",
+            "labstream_inlet_smooth_time_correction(",
+            "labstream_streaminfo_set_device_delay(",
+            "labstream_streaminfo_device_delay(",
+            "labstream_inlet_set_device_delay(",
+            "labstream_inlet_device_delay(",
+            "labstream_outlet_push_metadata(",
+            "labstream_inlet_has_live_metadata(",
+            "labstream_inlet_metadata_count(",
+            "labstream_inlet_pull_metadata(",
+            "labstream_streaminfo_is_relayed(",
+            "labstream_ws_bridge_start(",
+            "labstream_ws_bridge_port(",
+            "labstream_ws_bridge_stop(",
+            "labstream_set_encryption(",
+            "labstream_inlet_encrypted(",
+            "labstream_sync_create(",
+            "labstream_sync_total_channels(",
+            "labstream_sync_pull(",
+            "labstream_sync_destroy(",
+            "labstream_doctor_json(",
+        ];
+        for name in functions {
+            assert!(header.contains(name), "labstream.h is missing {name}");
+        }
+        for item in [
+            "struct labstream_inlet_health",
+            "struct labstream_gap",
+            "struct labstream_consumer_health",
+            "#define LABSTREAM_GAP_LOST 0",
+            "#define LABSTREAM_GAP_DROPPED 1",
+            "#define LABSTREAM_POST_DRIFT 16u",
+            "#define LABSTREAM_POST_DEVICE_DELAY 32u",
+        ] {
+            assert!(header.contains(item), "labstream.h is missing {item}");
+        }
+    }
+
+    #[test]
+    fn library_info_reports_labstream_version() {
+        unsafe {
+            assert_eq!(
+                cstr(lsl_library_info()),
+                concat!("labstream ", env!("CARGO_PKG_VERSION"), " (protocol 1.10)")
+            );
         }
     }
 }

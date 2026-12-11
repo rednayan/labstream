@@ -285,15 +285,17 @@ All six jobs must pass.
    Each line must end in `200`. A `404` means that crates.io does not hold that
    crate at that version.
 
-2. **The GitHub release.** It must show the notes and three files:
+2. **The GitHub release.** It must show the notes and seven files:
 
    ```sh
    gh release view vX.Y.Z -R rednayan/labstream
    ```
 
-   The files are `liblsl-x86_64-linux.so`, `liblsl-aarch64-macos.dylib`,
-   `lsl-x86_64-windows.dll`, `labstream-x86_64-linux`,
-   `labstream-aarch64-macos`, and `labstream-x86_64-windows.exe`.
+   The files are `labstream-lsl-x86_64-linux.so`,
+   `labstream-lsl-aarch64-macos.dylib`, `labstream-lsl-x86_64-windows.dll`,
+   `labstream.h`, `labstream-x86_64-linux`, `labstream-aarch64-macos`, and
+   `labstream-x86_64-windows.exe`. The three `labstream-*` CLI binaries exist
+   for the `install.sh` and `install.ps1` scripts.
 
 3. **docs.rs.** docs.rs builds the documentation of each crate some minutes
    after the publish. Open `https://docs.rs/labstream/X.Y.Z` to see it.
@@ -333,15 +335,16 @@ go in that list.
 
 ### `binaries`
 
-It builds `labstream-capi` in release mode on `ubuntu-latest`,
-`macos-latest`, and `windows-latest`. It reads the file name from the report
-of Cargo, and it gives each file a name that states the platform:
+It builds `labstream-capi` and `labstream-cli` in release mode on
+`ubuntu-22.04`, `macos-latest`, and `windows-latest`. It reads the file name
+from the report of Cargo, and it gives each shared library a uniform name that
+states the platform:
 
-| Platform | File |
-|---|---|
-| Linux, x86-64 | `liblsl-x86_64-linux.so` |
-| macOS, Apple silicon | `liblsl-aarch64-macos.dylib` |
-| Windows, x86-64 | `lsl-x86_64-windows.dll` |
+| Platform | Shared library file | CLI binary (for install scripts) |
+|---|---|---|
+| Linux, x86-64 | `labstream-lsl-x86_64-linux.so` | `labstream-x86_64-linux` |
+| macOS, Apple silicon | `labstream-lsl-aarch64-macos.dylib` | `labstream-aarch64-macos` |
+| Windows, x86-64 | `labstream-lsl-x86_64-windows.dll` | `labstream-x86_64-windows.exe` |
 
 It stores each file as an artifact of the run. It runs on the push of a tag and
 on a run from the Actions tab.
@@ -349,9 +352,10 @@ on a run from the Actions tab.
 ### `release`
 
 It runs only on the push of a tag, after `publish` and `binaries` pass. It
-takes the section of `CHANGELOG.md` for the version, and it adds install
-instructions. Then it runs `gh release create` with those notes and the three
-files. `--verify-tag` makes sure that the tag exists on GitHub.
+copies `crates/labstream-capi/include/labstream.h` into `assets/`, takes the
+section of `CHANGELOG.md` for the version, and adds install instructions. Then
+it runs `gh release create` with those notes and all seven files. `--verify-tag`
+makes sure that the tag exists on GitHub.
 
 ## When something fails
 
@@ -516,7 +520,7 @@ Use these steps when the `release` job cannot run.
 To add one file to a release that exists:
 
 ```sh
-gh release upload vX.Y.Z -R rednayan/labstream liblsl-x86_64-linux.so
+gh release upload vX.Y.Z -R rednayan/labstream labstream-lsl-x86_64-linux.so
 ```
 
 A GitHub release can be edited or deleted at any time, in the Releases page or

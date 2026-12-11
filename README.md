@@ -6,6 +6,83 @@ This library speaks the protocol of the C++ library at `sccn/liblsl`. An
 unchanged application that was written for liblsl runs on it. pylsl,
 LabRecorder, and a third-party recorder each do so.
 
+## Quick install
+
+### Terminal CLI (`labstream`)
+
+Install the standalone CLI (`doctor`, `top`, `play`, `relay`, and `calibrate`).
+The install script fetches the release binary for your platform and adds
+`labstream` to `PATH`.
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://phasicapp.com/install.ps1 | iex
+```
+
+**Linux (x86-64) / macOS (Apple silicon):**
+
+```sh
+curl -fsSL https://phasicapp.com/install.sh | sh
+```
+
+To remove the CLI binary and its `PATH` entry:
+
+```powershell
+# Windows (PowerShell)
+irm https://phasicapp.com/uninstall.ps1 | iex
+```
+
+```sh
+# Linux / macOS
+curl -fsSL https://phasicapp.com/uninstall.sh | sh
+```
+
+`labstream relay --ws-port 8765` also starts the opt-in WebSocket bridge for the
+[live browser viewer](https://phasicapp.com/labstream/live).
+
+### Drop-in `liblsl` library (C, C++, Python)
+
+Download the prebuilt shared library from
+[GitHub Releases](https://github.com/rednayan/labstream/releases). You need no
+Rust toolchain.
+
+Each `labstream-lsl-*` file is the `labstream` C library (`labstream-capi`). It
+exports all 165 standard `liblsl` C symbols and all 33 `labstream_*` extensions.
+There is no separate `labstream.dll` or `liblabstream.so`.
+
+| Platform | File in the release | Drop-in filename |
+|---|---|---|
+| Linux, x86-64 | `labstream-lsl-x86_64-linux.so` | `liblsl.so` |
+| macOS, Apple silicon | `labstream-lsl-aarch64-macos.dylib` | `liblsl.dylib` |
+| Windows, x86-64 | `labstream-lsl-x86_64-windows.dll` | `lsl.dll` |
+| C / C++ extensions header | `labstream.h` | `labstream.h` |
+
+For Python (`pylsl` or `mne-lsl`), set `PYLSL_LIB` or `MNE_LSL_LIB`:
+
+```sh
+# Linux / macOS
+export PYLSL_LIB=/path/to/labstream-lsl-x86_64-linux.so
+export MNE_LSL_LIB=/path/to/labstream-lsl-x86_64-linux.so
+```
+
+```powershell
+# Windows (PowerShell)
+$env:PYLSL_LIB = "C:\path\to\labstream-lsl-x86_64-windows.dll"
+$env:MNE_LSL_LIB = "C:\path\to\labstream-lsl-x86_64-windows.dll"
+```
+
+For a prebuilt C or C++ application such as LabRecorder, rename the file to the
+drop-in filename in the table. Include `labstream.h`
+(`crates/labstream-capi/include/labstream.h`) to call the 33 `labstream_*` C
+extensions.
+
+### Rust library
+
+```sh
+cargo add labstream
+```
+
 ## Status
 
 This is version 0.2.3, and it is on crates.io. The protocol work is complete
@@ -166,28 +243,33 @@ cargo run --release -p labstream-net --example publish -- --name RustTest
 
 ## Use the library from C, C++, or Python
 
-`labstream-capi` builds a shared library that exports the 165 C symbols of
-liblsl. A C or C++ program links against it with no change to its source.
+`labstream-capi` builds a single shared library that exports all 165 standard
+`liblsl` C symbols and all 33 `labstream_*` extensions. A C or C++ program
+links against it with no change to its source.
 
 ### Download a built library
 
 Each [GitHub release](https://github.com/rednayan/labstream/releases) carries
-the library for three platforms. You need no Rust toolchain for it.
+the library for three platforms and the `labstream.h` extension header. You
+need no Rust toolchain.
 
-| Platform | File in the release | Name that an application loads |
+| Platform | File in the release | Drop-in filename |
 |---|---|---|
-| Linux, x86-64 | `liblsl-x86_64-linux.so` | `liblsl.so` |
-| macOS, Apple silicon | `liblsl-aarch64-macos.dylib` | `liblsl.dylib` |
-| Windows, x86-64 | `lsl-x86_64-windows.dll` | `lsl.dll` |
+| Linux, x86-64 | `labstream-lsl-x86_64-linux.so` | `liblsl.so` |
+| macOS, Apple silicon | `labstream-lsl-aarch64-macos.dylib` | `liblsl.dylib` |
+| Windows, x86-64 | `labstream-lsl-x86_64-windows.dll` | `lsl.dll` |
+| C / C++ extensions header | `labstream.h` | `labstream.h` |
 
 Download the file for your platform from the release page, or with `gh`:
 
 ```sh
-gh release download -R rednayan/labstream --pattern 'liblsl-x86_64-linux.so'
+gh release download -R rednayan/labstream --pattern 'labstream-lsl-x86_64-linux.so'
 ```
 
-If an application loads the library by name, rename the file to the name in
-the third column.
+If an application loads the library by name, rename the file to the drop-in
+filename in the third column. Include `crates/labstream-capi/include/labstream.h`
+(or download `labstream.h` from the release) to call the 33 `labstream_*`
+extensions from C or C++.
 
 ### Build the library
 
@@ -195,44 +277,21 @@ the third column.
 cargo build -p labstream-capi --release
 ```
 
-The result is in `target/release/`, with the name in the third column above.
+The result is in `target/release/`, with the drop-in filename in the third
+column above.
 
 ### Use it from Python
 
-pylsl reads the path of the library from the environment:
+`pylsl` and `mne-lsl` read the library path from the environment:
 
 ```sh
-export PYLSL_LIB=/path/to/liblsl.so
+export PYLSL_LIB=/path/to/labstream-lsl-x86_64-linux.so
+export MNE_LSL_LIB=/path/to/labstream-lsl-x86_64-linux.so
 ```
-
-## Install the CLI (`labstream`)
-
-The standalone CLI provides `doctor`, `top`, `play`, `relay` (including the
-WebSocket bridge for the [live browser viewer](https://phasicapp.com/labstream/live)),
-and `calibrate`.
-
-**Windows (PowerShell):**
 
 ```powershell
-irm https://phasicapp.com/install.ps1 | iex
-```
-
-**Linux (x86-64) / macOS (Apple silicon):**
-
-```sh
-curl -fsSL https://phasicapp.com/install.sh | sh
-```
-
-To uninstall later (removes the binary and PATH entry):
-
-```powershell
-# Windows (PowerShell)
-irm https://phasicapp.com/uninstall.ps1 | iex
-```
-
-```sh
-# Linux / macOS
-curl -fsSL https://phasicapp.com/uninstall.sh | sh
+$env:PYLSL_LIB = "C:\path\to\labstream-lsl-x86_64-windows.dll"
+$env:MNE_LSL_LIB = "C:\path\to\labstream-lsl-x86_64-windows.dll"
 ```
 
 ## Build and test
