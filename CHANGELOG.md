@@ -5,6 +5,27 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-11
+
+This patch release fixes a double free crash in `pylsl` on repeated `cf_string`
+chunk pulls. All four C-ABI string pull functions now clear every slot in the
+caller buffer before each read.
+
+### Fixed
+
+- `labstream-capi`: clear every pointer slot in `lsl_pull_chunk_str`,
+  `lsl_pull_chunk_buf`, `lsl_pull_sample_str`, and `lsl_pull_sample_buf` before
+  each read, and zero `lengths` in the `_buf` variants. On `cf_string` streams,
+  `pylsl` reuses one pointer array and passes every non-null slot to
+  `lsl_destroy_string`. A smaller or empty pull left stale pointers in the tail
+  and aborted Python with a double free.
+
+### Added
+
+- `labstream-capi` and `conformance/oracle/pylsl_check.py`: add C-ABI and
+  `pylsl` regression tests for reused string buffers across smaller, empty, and
+  timed-out pulls.
+
 ## [0.2.4] - 2026-12-11
 
 This patch release adds the `labstream.h` C extension header and renames the
@@ -577,7 +598,8 @@ Layer.
 - Protocol 1.00. That version carries every sample in a Boost archive. An
   inlet that asks for 1.00 gets a refusal, not a wrong read.
 
-[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/rednayan/labstream/releases/tag/v0.2.5
 [0.2.4]: https://github.com/rednayan/labstream/releases/tag/v0.2.4
 [0.2.3]: https://github.com/rednayan/labstream/releases/tag/v0.2.3
 [0.2.2]: https://github.com/rednayan/labstream/releases/tag/v0.2.2
