@@ -5,6 +5,13 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-11
+
+This patch release adds the `labstream.h` C extension header and renames the
+prebuilt drop-in shared libraries to uniform `labstream-lsl-*` names. It also
+fixes `lsl_library_info` to report `labstream` and places the terminal CLI
+and drop-in library install guides at the top of the documentation.
+
 ### Fixed
 
 - `labstream-capi`: `lsl_library_info` now returns
@@ -570,7 +577,8 @@ Layer.
 - Protocol 1.00. That version carries every sample in a Boost archive. An
   inlet that asks for 1.00 gets a refusal, not a wrong read.
 
-[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/rednayan/labstream/releases/tag/v0.2.4
 [0.2.3]: https://github.com/rednayan/labstream/releases/tag/v0.2.3
 [0.2.2]: https://github.com/rednayan/labstream/releases/tag/v0.2.2
 [0.2.1]: https://github.com/rednayan/labstream/releases/tag/v0.2.1
