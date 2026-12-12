@@ -5752,18 +5752,25 @@ mod tests {
     #[test]
     fn capi_get_fullinfo_returns_null_on_error_and_open_distinguishes_lost_vs_timeout() {
         unsafe {
-            let info = lsl_create_streaminfo(
-                b"CapiLostFullinfo\0".as_ptr() as *const c_char,
-                b"EEG\0".as_ptr() as *const c_char,
-                1,
-                100.0,
-                Format::Float32 as c_int,
-                b"capilostfullinfo\0".as_ptr() as *const c_char,
-            );
-            let outlet = lsl_create_outlet(info, 0, 360);
-            let full = lsl_get_info(outlet);
-            // Destroy outlet so its TCP port refuses connections.
-            lsl_destroy_outlet(outlet);
+            // Bind and drop an ephemeral loopback port outside LSL's shared
+            // 16572..16604 port range so parallel tests cannot reuse it.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+            let dead_port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let xml = CString::new(format!(
+                "<?xml version=\"1.0\"?><info>\
+                 <name>CapiLostFullinfo</name><type>EEG</type>\
+                 <channel_count>1</channel_count><channel_format>float32</channel_format>\
+                 <source_id>capilostfullinfo</source_id><nominal_srate>100</nominal_srate>\
+                 <version>1.100000000000000</version><created_at>0</created_at>\
+                 <uid>uid-capilostfullinfo</uid><session_id>default</session_id>\
+                 <hostname>localhost</hostname><v4address>127.0.0.1</v4address>\
+                 <v4data_port>{dead_port}</v4data_port><v4service_port>{dead_port}</v4service_port>\
+                 <v6address></v6address><v6data_port>0</v6data_port><v6service_port>0</v6service_port>\
+                 <desc /></info>"
+            ))
+            .unwrap();
+            let full = lsl_streaminfo_from_xml(xml.as_ptr());
 
             let inlet_no_rec = lsl_create_inlet(full, 360, 0, 0);
             let mut ec = -99;
@@ -5782,11 +5789,12 @@ mod tests {
             assert_eq!(ec, LSL_TIMEOUT_ERROR);
 
             // Non-recovering open against dead outlet returns LSL_LOST_ERROR.
-            lsl_open_stream(inlet_no_rec, 0.5, &mut ec);
+            // Windows loopback SYN retries take ~2 s before reporting WSAECONNREFUSED.
+            lsl_open_stream(inlet_no_rec, 5.0, &mut ec);
             assert_eq!(ec, LSL_LOST_ERROR);
 
             // lsl_get_fullinfo against dead outlet returns null + LSL_LOST_ERROR.
-            let got = lsl_get_fullinfo(inlet_no_rec, 0.5, &mut ec);
+            let got = lsl_get_fullinfo(inlet_no_rec, 5.0, &mut ec);
             assert!(got.is_null());
             assert_eq!(ec, LSL_LOST_ERROR);
 
@@ -5808,7 +5816,6 @@ mod tests {
             lsl_destroy_inlet(inlet_rec);
             lsl_destroy_inlet(inlet_no_rec);
             lsl_destroy_streaminfo(full);
-            lsl_destroy_streaminfo(info);
         }
     }
 

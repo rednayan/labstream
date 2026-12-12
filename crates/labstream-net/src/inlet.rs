@@ -2602,6 +2602,12 @@ pub fn read_fullinfo(known: &StreamInfo, timeout: Duration) -> std::io::Result<S
 
     let mut text = String::new();
     stream.read_to_string(&mut text)?;
+    if text.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the outlet closed before sending fullinfo",
+        ));
+    }
     StreamInfo::from_fullinfo_xml(&text).map_err(std::io::Error::other)
 }
 
@@ -2706,11 +2712,24 @@ fn handshake(
                 break;
             }
             Err(labstream_proto::header::Error::Incomplete) => {}
+            Err(e @ labstream_proto::header::Error::UidMismatch { .. }) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    e.to_string(),
+                ));
+            }
+            Err(ref e @ labstream_proto::header::Error::Status(ref s)) if s.code == 404 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    e.to_string(),
+                ));
+            }
             Err(e) => return Err(std::io::Error::other(e.to_string())),
         }
         let n = stream.read(&mut tmp)?;
         if n == 0 {
-            return Err(std::io::Error::other(
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
                 "the outlet closed during the handshake",
             ));
         }
@@ -2742,7 +2761,8 @@ fn handshake(
         }
         let n = stream.read(&mut tmp)?;
         if n == 0 {
-            return Err(std::io::Error::other(
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
                 "the outlet closed before the test pattern",
             ));
         }
