@@ -331,8 +331,19 @@ impl RelayService {
     /// Poll discovery, attach new matching streams, and drop finished relays.
     /// Returns descriptions of newly attached relays.
     pub fn poll(&mut self) -> Vec<(String, StreamInfo)> {
-        self.active.retain(|_, r| r.is_running());
         let found = self.resolver.results(usize::MAX);
+        let visible_uids: HashSet<String> = found.iter().map(|i| i.uid.clone()).collect();
+        let mut removed_own = Vec::new();
+        self.active.retain(|uid, r| {
+            let keep = r.is_running() && (r.is_connected() || visible_uids.contains(uid));
+            if !keep {
+                removed_own.push(r.info().uid.clone());
+            }
+            keep
+        });
+        for uid in removed_own {
+            self.own_uids.remove(&uid);
+        }
         let mut started = Vec::new();
         for info in found {
             if self.active.contains_key(&info.uid) || !self.matches(&info) {

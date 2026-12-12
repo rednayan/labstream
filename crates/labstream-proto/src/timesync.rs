@@ -58,11 +58,18 @@ pub struct Answer {
 pub fn parse_answer(buf: &[u8]) -> Option<Answer> {
     let text = String::from_utf8_lossy(buf);
     let mut parts = text.split_whitespace();
+    let wave_id = parts.next()?.parse().ok()?;
+    let t0: f64 = parts.next()?.parse().ok()?;
+    let t1: f64 = parts.next()?.parse().ok()?;
+    let t2: f64 = parts.next()?.parse().ok()?;
+    if !t0.is_finite() || !t1.is_finite() || !t2.is_finite() {
+        return None;
+    }
     Some(Answer {
-        wave_id: parts.next()?.parse().ok()?,
-        t0: parts.next()?.parse().ok()?,
-        t1: parts.next()?.parse().ok()?,
-        t2: parts.next()?.parse().ok()?,
+        wave_id,
+        t0,
+        t1,
+        t2,
     })
 }
 
@@ -125,8 +132,14 @@ impl Burst {
         if a.wave_id != self.wave_id {
             return false;
         }
+        if !t3.is_finite() || !a.t0.is_finite() || !a.t1.is_finite() || !a.t2.is_finite() {
+            return false;
+        }
         let e = estimate(a, t3);
         let local_mid = 0.5 * (a.t0 + t3);
+        if !e.rtt.is_finite() || !e.offset.is_finite() || !local_mid.is_finite() {
+            return false;
+        }
         self.seen += 1;
         match self.best {
             Some((b, _)) if b.rtt <= e.rtt => {}
@@ -257,5 +270,44 @@ mod tests {
         );
         // The computed offset is 5. liblsl stores minus 5.
         assert!((b.time_offset().unwrap() + 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn non_finite_answers_are_rejected_and_never_overwrite_best() {
+        assert_eq!(parse_answer(b" 1 NaN 1.0 1.0"), None);
+        assert_eq!(parse_answer(b" 1 0.0 inf 1.0"), None);
+        assert_eq!(parse_answer(b" 1 0.0 1.0 -inf"), None);
+
+        let mut b = Burst::new(7);
+        assert!(b.accept(
+            &Answer {
+                wave_id: 7,
+                t0: 1.0,
+                t1: 2.0,
+                t2: 2.0,
+            },
+            1.01
+        ));
+        assert!(!b.accept(
+            &Answer {
+                wave_id: 7,
+                t0: 1.0,
+                t1: f64::NAN,
+                t2: 2.0,
+            },
+            1.02
+        ));
+        assert!(!b.accept(
+            &Answer {
+                wave_id: 7,
+                t0: 1.0,
+                t1: 2.0,
+                t2: f64::INFINITY,
+            },
+            1.02
+        ));
+        assert_eq!(b.accepted(), 1);
+        assert!(b.time_offset().unwrap().is_finite());
+        assert!(b.uncertainty().unwrap().is_finite());
     }
 }

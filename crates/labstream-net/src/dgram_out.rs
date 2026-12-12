@@ -55,17 +55,42 @@ pub(crate) fn sample_fits(format: Format, channels: usize) -> bool {
     }
 }
 
-/// The UDP socket of one connection, bound in the LSL port range, in the
-/// address family of the TCP peer.
-pub(crate) fn bind(peer: SocketAddr) -> Option<UdpSocket> {
-    let cfg = crate::config::get();
-    let host: IpAddr = if peer.is_ipv6() {
+fn bind_udp(v6: bool, port: u16) -> std::io::Result<UdpSocket> {
+    let host: IpAddr = if v6 {
         std::net::Ipv6Addr::UNSPECIFIED.into()
     } else {
         std::net::Ipv4Addr::UNSPECIFIED.into()
     };
-    (cfg.base_port..cfg.base_port.saturating_add(cfg.port_range))
-        .find_map(|p| UdpSocket::bind((host, p)).ok())
+    let sock = socket2::Socket::new(
+        if v6 {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        },
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    if v6 {
+        sock.set_only_v6(true)?;
+    }
+    sock.bind(&SocketAddr::new(host, port).into())?;
+    Ok(sock.into())
+}
+
+/// The UDP socket of one connection, bound in the LSL port range, in the
+/// address family of the TCP peer.
+pub(crate) fn bind(peer: SocketAddr) -> Option<UdpSocket> {
+    let cfg = crate::config::get();
+    let v6 = peer.is_ipv6();
+    crate::config::port_range_iter(cfg.base_port, cfg.port_range)
+        .find_map(|p| bind_udp(v6, p).ok())
+        .or_else(|| {
+            if cfg.allow_random_ports {
+                bind_udp(v6, 0).ok()
+            } else {
+                None
+            }
+        })
 }
 
 /// A random cookie.

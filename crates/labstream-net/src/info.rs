@@ -189,7 +189,8 @@ impl StreamInfo {
 
     /// Read a short description.
     pub fn from_shortinfo_xml(xml: &str) -> Option<Self> {
-        let s = labstream_proto::discovery::ShortInfo::parse(xml)?;
+        use labstream_proto::discovery::{xml_tag_text, ShortInfo};
+        let s = ShortInfo::parse(xml)?;
         Some(StreamInfo {
             name: s.name,
             stream_type: s.stream_type,
@@ -197,20 +198,26 @@ impl StreamInfo {
             format: format_from_name(&s.channel_format)?,
             nominal_srate: s.nominal_srate,
             source_id: s.source_id,
-            session_id: tag(xml, "session_id").unwrap_or("default").to_string(),
+            session_id: xml_tag_text(xml, "session_id").unwrap_or_else(|| "default".to_string()),
             hostname: s.hostname,
             uid: s.uid,
-            created_at: tag(xml, "created_at")
+            created_at: xml_tag_text(xml, "created_at")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0.0),
-            v4address: tag(xml, "v4address").unwrap_or("").trim().to_string(),
-            v6address: tag(xml, "v6address").unwrap_or("").trim().to_string(),
+            v4address: xml_tag_text(xml, "v4address")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            v6address: xml_tag_text(xml, "v6address")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             v4data_port: s.v4data_port,
             v4service_port: s.v4service_port,
-            v6data_port: tag(xml, "v6data_port")
+            v6data_port: xml_tag_text(xml, "v6data_port")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
-            v6service_port: tag(xml, "v6service_port")
+            v6service_port: xml_tag_text(xml, "v6service_port")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
             desc: crate::desc::Node::element("desc"),
@@ -500,14 +507,6 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let open = format!("<{name}>");
-    let close = format!("</{name}>");
-    let a = xml.find(&open)? + open.len();
-    let b = xml[a..].find(&close)? + a;
-    Some(&xml[a..b])
 }
 
 /// The host name of this machine, or `unknown`.
@@ -898,5 +897,29 @@ mod recovery {
         // The query then carries no source identifier either, so it can match
         // more than one stream.
         assert!(!i.recovery_query().contains("source_id"));
+    }
+
+    #[test]
+    fn from_shortinfo_xml_unescapes_entities_and_preserves_empty_session_id() {
+        let xml = "<?xml version=\"1.0\"?><info>\
+            <name>EEG &amp; EMG &lt;0&gt;</name>\
+            <type>Bio</type>\
+            <channel_count>4</channel_count>\
+            <channel_format>float32</channel_format>\
+            <source_id>dev&amp;1</source_id>\
+            <nominal_srate>250</nominal_srate>\
+            <uid>u-2</uid>\
+            <session_id />\
+            <hostname>box</hostname>\
+            <v4address />\
+            <v4data_port>16572</v4data_port>\
+            <v4service_port>16572</v4service_port>\
+            <desc><name>Inner</name></desc>\
+            </info>";
+        let parsed = StreamInfo::from_shortinfo_xml(xml).expect("shortinfo");
+        assert_eq!(parsed.name, "EEG & EMG <0>");
+        assert_eq!(parsed.source_id, "dev&1");
+        assert_eq!(parsed.session_id, "");
+        assert_eq!(parsed.v4address, "");
     }
 }

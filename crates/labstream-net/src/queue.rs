@@ -314,8 +314,8 @@ impl SampleQueue {
                 lost += 1;
             }
             q.push_back(s.clone());
+            q.back = q.back.wrapping_add(1);
         }
-        q.back = q.back.wrapping_add(samples.len() as u64);
         drop(q);
         if lost > 0 {
             self.dropped.fetch_add(lost, Ordering::SeqCst);
@@ -378,8 +378,6 @@ impl SampleQueue {
         let mut lost = 0u64;
         // Samples that the queue drops at once are never moved in.
         let skip = batch_len.saturating_sub(self.capacity);
-        // Each sample takes a number, also the ones that are never moved in.
-        q.back = q.back.wrapping_add(batch_len as u64);
         if skip > 0 {
             let old_len = q.len() as u64;
             if let Some(old) = q.q.front() {
@@ -396,6 +394,8 @@ impl SampleQueue {
             for s in samples.drain(..).skip(skip) {
                 q.push_back(s);
             }
+            // Each sample takes a number, also the ones that are never moved in.
+            q.back = base_pos.wrapping_add(batch_len as u64);
         } else {
             for s in samples.drain(..) {
                 if q.len() >= self.capacity {
@@ -403,6 +403,7 @@ impl SampleQueue {
                     lost += 1;
                 }
                 q.push_back(s);
+                q.back = q.back.wrapping_add(1);
             }
         }
         drop(q);
@@ -1902,5 +1903,36 @@ mod tests {
         let (s2, sk2) = q2.pop_with_skip(Duration::ZERO).unwrap();
         assert_eq!(index(&s2), 2);
         assert_eq!(sk2, 50);
+    }
+
+    #[test]
+    fn batch_overflow_attaches_drop_skips_to_first_surviving_sample() {
+        // Test push_owned_packed_with_skips on batch overflow (skip == 0).
+        let q = SampleQueue::new(4);
+        let mut first: Vec<Sample> = (0..4).map(sample).collect();
+        q.push_owned(&mut first);
+        let mut overflow: Vec<Sample> = (4..6).map(sample).collect();
+        q.push_owned(&mut overflow);
+
+        let (s2, sk2) = q.pop_with_skip(Duration::ZERO).unwrap();
+        assert_eq!(index(&s2), 2);
+        assert_eq!(sk2, 2);
+        let (s3, sk3) = q.pop_with_skip(Duration::ZERO).unwrap();
+        assert_eq!(index(&s3), 3);
+        assert_eq!(sk3, 0);
+
+        // Test push_many_packed on batch overflow.
+        let q2 = SampleQueue::new(4);
+        let b1: Vec<Sample> = (0..4).map(sample).collect();
+        q2.push_many(&b1);
+        let b2: Vec<Sample> = (4..6).map(sample).collect();
+        q2.push_many(&b2);
+
+        let (p2, psk2) = q2.pop_with_skip(Duration::ZERO).unwrap();
+        assert_eq!(index(&p2), 2);
+        assert_eq!(psk2, 2);
+        let (p3, psk3) = q2.pop_with_skip(Duration::ZERO).unwrap();
+        assert_eq!(index(&p3), 3);
+        assert_eq!(psk3, 0);
     }
 }

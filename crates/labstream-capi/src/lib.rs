@@ -1403,22 +1403,13 @@ unsafe fn push_chunk_packed_numeric<T>(
     if samples == 0 {
         return LSL_NO_ERROR;
     }
-    let mut first = if timestamp == 0.0 {
-        labstream_net::clock()
-    } else {
-        timestamp
-    };
-    if b.info.nominal_srate != LSL_IRREGULAR_RATE {
-        first -= (samples - 1) as f64 / b.info.nominal_srate;
-    }
     let row_bytes = chans * std::mem::size_of::<T>();
     let raw = std::slice::from_raw_parts(data as *const u8, samples * row_bytes);
     let block: Vec<PackedSample> = if format == b.info.format {
         (0..samples)
             .map(|k| {
-                let t = if k == 0 { first } else { LSL_DEDUCED_TIMESTAMP };
                 PackedSample::from_raw_bytes(
-                    t,
+                    0.0,
                     format,
                     Arc::from(&raw[k * row_bytes..(k + 1) * row_bytes]),
                 )
@@ -1427,9 +1418,8 @@ unsafe fn push_chunk_packed_numeric<T>(
     } else {
         let mut converted = Vec::with_capacity(samples);
         for k in 0..samples {
-            let t = if k == 0 { first } else { LSL_DEDUCED_TIMESTAMP };
             let s = PackedSample::from_raw_bytes(
-                t,
+                0.0,
                 format,
                 Arc::from(&raw[k * row_bytes..(k + 1) * row_bytes]),
             );
@@ -1440,7 +1430,7 @@ unsafe fn push_chunk_packed_numeric<T>(
         }
         converted
     };
-    b.outlet.push_samples_packed(block);
+    b.outlet.push_chunk_owned_packed(block, timestamp);
     LSL_NO_ERROR
 }
 
@@ -1528,24 +1518,15 @@ unsafe fn push_chunk_typed(
         return LSL_NO_ERROR;
     }
 
-    let mut first = if timestamp == 0.0 {
-        labstream_net::clock()
-    } else {
-        timestamp
-    };
-    if b.info.nominal_srate != LSL_IRREGULAR_RATE {
-        first -= (samples - 1) as f64 / b.info.nominal_srate;
-    }
-
     // One call for the whole chunk, so a consumer gets it with one write.
     let block: Vec<Sample> = (0..samples)
         .map(|k| Sample {
-            timestamp: if k == 0 { first } else { LSL_DEDUCED_TIMESTAMP },
+            timestamp: 0.0,
             values: (0..chans).map(|c| build(k * chans + c)).collect(),
         })
         .collect();
     if b.info.format == Format::String {
-        b.outlet.push_samples(block);
+        b.outlet.push_chunk(&block, timestamp);
     } else {
         let mut packed = Vec::with_capacity(block.len());
         for s in &block {
@@ -1554,7 +1535,7 @@ unsafe fn push_chunk_typed(
             };
             packed.push(c);
         }
-        b.outlet.push_samples_packed(packed);
+        b.outlet.push_chunk_owned_packed(packed, timestamp);
     }
     LSL_NO_ERROR
 }

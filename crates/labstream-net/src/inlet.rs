@@ -187,7 +187,7 @@ impl QueryWave {
                 for addr in &leg.targets {
                     let _ = s.send_to(&msg, (addr.as_str(), cfg.multicast_port));
                 }
-                for p in cfg.base_port..cfg.base_port + cfg.port_range {
+                for p in config::port_range_iter(cfg.base_port, cfg.port_range) {
                     for addr in &leg.targets {
                         let _ = s.send_to(&msg, (addr.as_str(), p));
                     }
@@ -204,7 +204,7 @@ impl QueryWave {
             let msg = discovery::build_query(query, leg.return_port, &self.query_id);
             for addr in peers {
                 let _ = leg.rx.send_to(&msg, (addr.as_str(), cfg.multicast_port));
-                for p in cfg.base_port..cfg.base_port + cfg.port_range {
+                for p in config::port_range_iter(cfg.base_port, cfg.port_range) {
                     let _ = leg.rx.send_to(&msg, (addr.as_str(), p));
                 }
             }
@@ -236,7 +236,7 @@ impl QueryWave {
                     for s in &leg.senders {
                         let _ = s.send_to(&msg, (bcast, cfg.multicast_port));
                     }
-                    for p in cfg.base_port..cfg.base_port + cfg.port_range {
+                    for p in config::port_range_iter(cfg.base_port, cfg.port_range) {
                         let _ = leg.rx.send_to(&msg, (bcast, p));
                     }
                 }
@@ -244,7 +244,7 @@ impl QueryWave {
             // 2. Unicast to known ARP/neighbor cache peers across the full port range.
             for ip in &neighbors {
                 let _ = leg.rx.send_to(&msg, (*ip, cfg.multicast_port));
-                for p in cfg.base_port..cfg.base_port + cfg.port_range {
+                for p in config::port_range_iter(cfg.base_port, cfg.port_range) {
                     let _ = leg.rx.send_to(&msg, (*ip, p));
                 }
             }
@@ -296,7 +296,7 @@ impl QueryWave {
                     if neighbors.contains(&peer) {
                         continue;
                     }
-                    for p in cfg.base_port..cfg.base_port + extra_ports {
+                    for p in config::port_range_iter(cfg.base_port, extra_ports) {
                         let _ = leg.rx.send_to(&msg, (peer, p));
                     }
                 }
@@ -485,7 +485,7 @@ pub(crate) fn probe_peers_tcp(peers: &[String], query: &str, budget: Duration) -
             }
         }
         for ip in addrs {
-            for p in cfg.base_port..cfg.base_port + cfg.port_range {
+            for p in config::port_range_iter(cfg.base_port, cfg.port_range) {
                 targets.push(SocketAddr::new(ip, p));
             }
         }
@@ -1074,8 +1074,13 @@ impl Inlet {
         }
         self.shm = self.conn.shm.lock().unwrap().clone();
         self.shm_gen = gen;
-        self.shm_expected_seq = None;
-        self.shm_last_ts = None;
+        let next = self.conn.shm_next_expected.load(Ordering::Acquire);
+        if next == u64::MAX {
+            self.shm_expected_seq = None;
+            self.shm_last_ts = None;
+        } else {
+            self.shm_expected_seq = Some(next);
+        }
     }
 
     /// Update sequence loss, drop gaps, dejitter skips, latency probe, and
@@ -1623,10 +1628,10 @@ impl Inlet {
         self.conn.metadata.lock().unwrap().pending.len()
     }
 
-    /// Adjust a raw outlet metadata timestamp with the inlet's active clock
-    /// synchronization and device-delay settings (opt-in flags match sample
-    /// timestamps).
-    fn adjust_metadata_timestamp(&self, raw: f64) -> f64 {
+    /// Adjust a raw outlet timestamp with the inlet's active clock
+    /// synchronization, drift, and device-delay settings so metadata and gap
+    /// timestamps match pulled sample timestamps.
+    fn adjust_raw_timestamp(&self, raw: f64) -> f64 {
         let mut ts = raw;
         let flags = self.post.options();
         if flags & labstream_time::flags::DRIFT != 0 {
@@ -1656,7 +1661,7 @@ impl Inlet {
             inbox.pending.drain(..).collect()
         };
         for u in &mut drained {
-            u.timestamp = self.adjust_metadata_timestamp(u.timestamp);
+            u.timestamp = self.adjust_raw_timestamp(u.timestamp);
         }
         drained
     }
@@ -1664,7 +1669,7 @@ impl Inlet {
     /// Pop the oldest pending live metadata update, if any.
     pub fn pull_metadata_one(&self) -> Option<labstream_proto::meta::MetadataUpdate> {
         let mut u = self.conn.metadata.lock().unwrap().pending.pop_front()?;
-        u.timestamp = self.adjust_metadata_timestamp(u.timestamp);
+        u.timestamp = self.adjust_raw_timestamp(u.timestamp);
         Some(u)
     }
 
@@ -1674,7 +1679,7 @@ impl Inlet {
     ) -> std::collections::BTreeMap<String, labstream_proto::meta::MetadataUpdate> {
         let mut map = self.conn.metadata.lock().unwrap().latest.clone();
         for u in map.values_mut() {
-            u.timestamp = self.adjust_metadata_timestamp(u.timestamp);
+            u.timestamp = self.adjust_raw_timestamp(u.timestamp);
         }
         map
     }
@@ -1757,30 +1762,14 @@ impl Inlet {
         }
     }
 
-    fn gap_clock_shift(&self) -> f64 {
-        if (self.post_options & flags::CLOCKSYNC) != 0 {
-            self.clock.offset().unwrap_or(0.0)
-        } else {
-            0.0
-        }
-    }
-
     /// Snapshot every gap recorded on this inlet, sorted by start timestamp.
     ///
     /// Includes both network/outlet losses (`GapKind::Lost`) and local buffer
     /// overflows (`GapKind::Dropped`).
     pub fn gaps(&self) -> Vec<Gap> {
-        let shift = self.gap_clock_shift();
-        let mut out = self.conn.gaps.lock().unwrap().snapshot(shift);
-        out.extend(self.queue.drop_gaps(shift));
-        for g in self.conn.shm_drop_gaps.lock().unwrap().iter() {
-            out.push(Gap {
-                start: g.start + shift,
-                end: g.end + shift,
-                count: g.count,
-                kind: g.kind,
-            });
-        }
+        let mut out = self.conn.gaps.lock().unwrap().snapshot(0.0);
+        out.extend(self.queue.drop_gaps(0.0));
+        out.extend(self.conn.shm_drop_gaps.lock().unwrap().iter().copied());
         if let Some(r) = self.conn.shm.lock().unwrap().as_ref() {
             let pending = r.pending_drops();
             if pending > 0 {
@@ -1788,13 +1777,17 @@ impl Inlet {
                     let last = f64::from_bits(self.conn.shm_last_ts_bits.load(Ordering::Relaxed));
                     let start = if last.is_finite() { last } else { end_ts };
                     out.push(Gap {
-                        start: start + shift,
-                        end: end_ts + shift,
+                        start,
+                        end: end_ts,
                         count: pending,
                         kind: GapKind::Dropped,
                     });
                 }
             }
+        }
+        for g in &mut out {
+            g.start = self.adjust_raw_timestamp(g.start);
+            g.end = self.adjust_raw_timestamp(g.end);
         }
         out.sort_by(|a, b| a.start.total_cmp(&b.start));
         out
@@ -1803,16 +1796,12 @@ impl Inlet {
     /// Drain and return every finalized gap recorded since the last call,
     /// sorted by start timestamp.
     pub fn take_gaps(&self) -> Vec<Gap> {
-        let shift = self.gap_clock_shift();
-        let mut out = self.conn.gaps.lock().unwrap().take(shift);
-        out.extend(self.queue.take_drop_gaps(shift));
-        for g in self.conn.shm_drop_gaps.lock().unwrap().drain(..) {
-            out.push(Gap {
-                start: g.start + shift,
-                end: g.end + shift,
-                count: g.count,
-                kind: g.kind,
-            });
+        let mut out = self.conn.gaps.lock().unwrap().take(0.0);
+        out.extend(self.queue.take_drop_gaps(0.0));
+        out.extend(self.conn.shm_drop_gaps.lock().unwrap().drain(..));
+        for g in &mut out {
+            g.start = self.adjust_raw_timestamp(g.start);
+            g.end = self.adjust_raw_timestamp(g.end);
         }
         out.sort_by(|a, b| a.start.total_cmp(&b.start));
         out
@@ -2060,6 +2049,7 @@ fn read_and_recover(
                 if conn.recover {
                     if let Some(exp) = old_shm.close_for_recovery() {
                         counter.resync(exp);
+                        conn.shm_next_expected.store(exp, Ordering::Release);
                     }
                 } else {
                     old_shm.close_local();
@@ -2170,6 +2160,13 @@ fn read_and_recover(
                     }
                     if let Some(a) = answer {
                         epoch = Some(a.epoch);
+                    }
+                    if new_shm.is_some()
+                        && conn.shm_next_expected.load(Ordering::Acquire) == u64::MAX
+                    {
+                        if let Some(exp) = counter.expected() {
+                            conn.shm_next_expected.store(exp, Ordering::Release);
+                        }
                     }
                     until = answer.map(|a| a.number);
                     *conn.shm.lock().unwrap() = new_shm.clone();
@@ -3123,5 +3120,43 @@ mod tests {
         for s in &leg.senders {
             assert_eq!(s.multicast_ttl_v4().unwrap(), want);
         }
+    }
+
+    #[test]
+    fn gaps_apply_device_delay_and_clocksync_matching_samples() {
+        let info = StreamInfo::new(
+            "GapShiftTest",
+            "EEG",
+            1,
+            labstream_wire::Format::Float32,
+            100.0,
+        );
+        let outlet = crate::Outlet::new(info).expect("outlet");
+        let mut inlet =
+            Inlet::open_with_buffer(outlet.info(), Duration::from_secs(2), 2).expect("inlet");
+        inlet.set_device_delay(0.050);
+        inlet.set_postprocessing(flags::DEVICE_DELAY);
+        assert!(outlet.wait_for_consumers(Duration::from_secs(2)));
+
+        // Overflow a 2-sample inlet buffer to record a Dropped gap.
+        for i in 0..8 {
+            outlet.push(&Sample {
+                timestamp: 100.0 + i as f64 * 0.01,
+                values: vec![labstream_wire::Value::F32(i as f32)],
+            });
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let first = inlet
+            .pull(Duration::from_secs(1))
+            .expect("pull")
+            .expect("sample");
+        let gaps = inlet.take_gaps();
+        assert!(!gaps.is_empty(), "expected drop gap");
+        assert!(
+            (gaps[0].end - first.timestamp).abs() < 1e-6,
+            "gap end {} must match post-processed sample ts {}",
+            gaps[0].end,
+            first.timestamp
+        );
     }
 }

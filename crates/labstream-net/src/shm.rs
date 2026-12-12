@@ -978,6 +978,8 @@ pub(crate) struct ShmReader {
     read_idx: AtomicU64,
     /// Cumulative drops observed from writer lapping this reader.
     dropped: AtomicU64,
+    /// Lapped drops observed while returning `None` (carried to the next popped sample).
+    pending_lapped: AtomicU64,
     /// Local close flag set by `Inlet::drop` or TCP EOF watcher.
     local_closed: AtomicBool,
     /// When true (during `recover == true` TCP disconnect), `try_pop_into`
@@ -1099,6 +1101,7 @@ impl ShmReader {
             capacity,
             read_idx: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            pending_lapped: AtomicU64::new(0),
             local_closed: AtomicBool::new(false),
             discard_closed: AtomicBool::new(false),
             in_pop: AtomicU32::new(0),
@@ -1175,7 +1178,9 @@ impl ShmReader {
     pub(crate) fn pending_drops(&self) -> u64 {
         let w = self.header().write_idx.load(Ordering::Acquire);
         let r = self.read_idx.load(Ordering::Acquire);
-        w.saturating_sub(r).saturating_sub(self.capacity as u64)
+        w.saturating_sub(r)
+            .saturating_sub(self.capacity as u64)
+            .saturating_add(self.pending_lapped.load(Ordering::Acquire))
     }
 
     /// Total local drops observed plus any currently unconsumed overflow.
@@ -1232,18 +1237,23 @@ impl ShmReader {
     #[inline]
     fn try_pop_into_inner(&self, dst: &mut [u8]) -> Option<ShmSampleMeta> {
         let hdr = self.header();
-        let mut lapped_total = 0u64;
+        let mut newly_lapped = 0u64;
         loop {
             let mut r = self.read_idx.load(Ordering::Relaxed);
             let w = hdr.write_idx.load(Ordering::Acquire);
             if r >= w {
+                if newly_lapped > 0 {
+                    self.pending_lapped
+                        .fetch_add(newly_lapped, Ordering::Release);
+                    hdr.read_idx.store(r, Ordering::Release);
+                }
                 return None;
             }
             let diff = w.wrapping_sub(r);
             if diff > self.capacity as u64 {
                 let new_r = w.wrapping_sub(self.capacity as u64);
                 let skipped = new_r.wrapping_sub(r);
-                lapped_total = lapped_total.saturating_add(skipped);
+                newly_lapped = newly_lapped.saturating_add(skipped);
                 r = new_r;
             }
             let ptr = self.slot_ptr(r);
@@ -1255,7 +1265,7 @@ impl ShmReader {
                     // Writer is overwriting slot `r`; advance and retry.
                     let next_r = r.wrapping_add(1);
                     self.read_idx.store(next_r, Ordering::Relaxed);
-                    lapped_total = lapped_total.saturating_add(1);
+                    newly_lapped = newly_lapped.saturating_add(1);
                     continue;
                 }
                 let sample_seq = std::ptr::read(ptr.add(8) as *const u64);
@@ -1274,19 +1284,23 @@ impl ShmReader {
                 // Slot changed mid-read; retry from current writer head.
                 let next_r = r.wrapping_add(1);
                 self.read_idx.store(next_r, Ordering::Relaxed);
-                lapped_total = lapped_total.saturating_add(1);
+                newly_lapped = newly_lapped.saturating_add(1);
                 continue;
             }
             let next_r = r.wrapping_add(1);
             self.read_idx.store(next_r, Ordering::Release);
             hdr.read_idx.store(next_r, Ordering::Release);
-            if lapped_total > 0 {
-                self.dropped.fetch_add(lapped_total, Ordering::Release);
+            let total_lapped = self
+                .pending_lapped
+                .swap(0, Ordering::AcqRel)
+                .saturating_add(newly_lapped);
+            if total_lapped > 0 {
+                self.dropped.fetch_add(total_lapped, Ordering::Release);
             }
             return Some(ShmSampleMeta {
                 sample_seq,
                 timestamp: f64::from_bits(ts_bits),
-                lapped_drops: lapped_total,
+                lapped_drops: total_lapped,
             });
         }
     }
@@ -1582,5 +1596,35 @@ mod tests {
         assert_eq!(parse_shm_ok(b"shm-no"), None);
         assert_eq!(parse_shm_ok(b"shm-ok 1234"), None);
         assert_eq!(parse_shm_ok(b"shm-ok 0123456789ABCDEF"), None);
+    }
+
+    #[test]
+    fn shm_lapped_last_slot_preserves_drop_count_without_double_counting() {
+        let writer = ShmWriter::create(Format::Float32, 1, 4).expect("create");
+        let reader = ShmReader::open(writer.id(), Format::Float32, 1).expect("open");
+        writer.unlink_name();
+
+        let raw = 1.0f32.to_ne_bytes();
+        writer.push_raw_one(10, 100.0, &raw, None);
+
+        // Simulate writer currently overwriting slot 0 (odd version) while write_idx == 1.
+        let slot0 = reader.slot_ptr(0) as *const AtomicU64;
+        // SAFETY: slot 0 is inside the live mapping owned by `writer`.
+        unsafe {
+            (*slot0).store(1, Ordering::Release);
+        }
+
+        let mut dst = [0u8; 4];
+        assert!(reader.try_pop_into(&mut dst).is_none());
+        assert_eq!(reader.pending_drops(), 1);
+        assert_eq!(reader.total_dropped(), 1);
+
+        // Next sample written carries the deferred lapped drop with no double-count.
+        writer.push_raw_one(11, 101.0, &raw, None);
+        let meta = reader.try_pop_into(&mut dst).expect("next sample");
+        assert_eq!(meta.sample_seq, 11);
+        assert_eq!(meta.lapped_drops, 1);
+        assert_eq!(reader.pending_drops(), 0);
+        assert_eq!(reader.total_dropped(), 1);
     }
 }

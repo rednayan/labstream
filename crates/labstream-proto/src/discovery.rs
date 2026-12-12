@@ -113,30 +113,105 @@ pub struct ShortInfo {
     pub v4service_port: u16,
 }
 
-fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let open = format!("<{name}>");
-    let close = format!("</{name}>");
-    let a = xml.find(&open)? + open.len();
-    let b = xml[a..].find(&close)? + a;
-    Some(&xml[a..b])
+/// Decode XML entity references in text (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`, `&#NNN;`, and `&#xHHH;`). Unknown or unterminated references stay
+/// unchanged.
+pub fn unescape_xml(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract the unescaped text of a top-level `<info>` child element.
+///
+/// Handles self-closing tags such as `<session_id />` as `Some("")`, ignores
+/// nested elements inside `<desc>`, and unescapes XML entities.
+pub fn xml_tag_text(xml: &str, name: &str) -> Option<String> {
+    let scope = match xml.find("<desc") {
+        Some(pos) => {
+            let next = xml.as_bytes().get(pos + 5).copied();
+            if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+                &xml[..pos]
+            } else {
+                xml
+            }
+        }
+        None => xml,
+    };
+    let needle = format!("<{name}");
+    let mut search = scope;
+    while let Some(pos) = search.find(&needle) {
+        let after_name = &search[pos + needle.len()..];
+        let &delim = after_name.as_bytes().first()?;
+        if !matches!(delim, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+            search = after_name;
+            continue;
+        }
+        let close_gt = after_name.find('>')?;
+        let tag_tail = &after_name[..close_gt];
+        if tag_tail.trim_end().ends_with('/') {
+            return Some(String::new());
+        }
+        let body = &after_name[close_gt + 1..];
+        let close = format!("</{name}>");
+        let end = body.find(&close)?;
+        return Some(unescape_xml(&body[..end]));
+    }
+    None
 }
 
 impl ShortInfo {
     /// Read the fields out of a short description.
     pub fn parse(xml: &str) -> Option<Self> {
         Some(ShortInfo {
-            name: tag(xml, "name")?.to_string(),
-            stream_type: tag(xml, "type").unwrap_or("").to_string(),
-            channel_count: tag(xml, "channel_count")?.trim().parse().ok()?,
-            channel_format: tag(xml, "channel_format")?.trim().to_string(),
-            uid: tag(xml, "uid")?.to_string(),
-            source_id: tag(xml, "source_id").unwrap_or("").to_string(),
-            nominal_srate: tag(xml, "nominal_srate")
+            name: xml_tag_text(xml, "name")?,
+            stream_type: xml_tag_text(xml, "type").unwrap_or_default(),
+            channel_count: xml_tag_text(xml, "channel_count")?.trim().parse().ok()?,
+            channel_format: xml_tag_text(xml, "channel_format")?.trim().to_string(),
+            uid: xml_tag_text(xml, "uid")?,
+            source_id: xml_tag_text(xml, "source_id").unwrap_or_default(),
+            nominal_srate: xml_tag_text(xml, "nominal_srate")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0.0),
-            hostname: tag(xml, "hostname").unwrap_or("").to_string(),
-            v4data_port: tag(xml, "v4data_port")?.trim().parse().ok()?,
-            v4service_port: tag(xml, "v4service_port")?.trim().parse().ok()?,
+            hostname: xml_tag_text(xml, "hostname").unwrap_or_default(),
+            v4data_port: xml_tag_text(xml, "v4data_port")?.trim().parse().ok()?,
+            v4service_port: xml_tag_text(xml, "v4service_port")?.trim().parse().ok()?,
         })
     }
 }
@@ -195,5 +270,29 @@ mod tests {
         assert_eq!(s.v4data_port, 16572);
         assert_eq!(s.v4service_port, 16572);
         assert!((s.nominal_srate - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shortinfo_unescapes_entities_and_handles_self_closing_tags() {
+        let xml = "<?xml version=\"1.0\"?><info>\
+            <name>A &amp; B &lt;1&gt; &#65; &#x42;</name>\
+            <type />\
+            <channel_count>2</channel_count>\
+            <channel_format>float32</channel_format>\
+            <source_id />\
+            <nominal_srate>50</nominal_srate>\
+            <uid>u-1</uid>\
+            <session_id />\
+            <hostname>h&apos;1&quot;</hostname>\
+            <v4data_port>16572</v4data_port>\
+            <v4service_port>16573</v4service_port>\
+            <desc><name>Nested</name></desc>\
+            </info>";
+        let s = ShortInfo::parse(xml).expect("shortinfo");
+        assert_eq!(s.name, "A & B <1> A B");
+        assert_eq!(s.stream_type, "");
+        assert_eq!(s.source_id, "");
+        assert_eq!(s.hostname, "h'1\"");
+        assert_eq!(xml_tag_text(xml, "session_id"), Some(String::new()));
     }
 }

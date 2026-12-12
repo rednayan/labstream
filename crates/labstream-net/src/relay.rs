@@ -14,7 +14,7 @@ use labstream_wire::PackedSample;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// XML tag appended to `<desc>` of a relayed stream so an inlet can tell a
 /// relayed stream from its source stream even when the names match.
@@ -41,6 +41,9 @@ pub struct RelayOptions {
     pub buffer_samples: Option<i32>,
     /// Timeout for initial connection and `LSL:fullinfo` fetch.
     pub open_timeout: Duration,
+    /// Optional grace period after the source disconnects before stopping the
+    /// relay. `None` keeps recovering indefinitely.
+    pub disconnect_timeout: Option<Duration>,
 }
 
 impl Default for RelayOptions {
@@ -51,6 +54,7 @@ impl Default for RelayOptions {
             history_limits: None,
             buffer_samples: None,
             open_timeout: Duration::from_secs(5),
+            disconnect_timeout: None,
         }
     }
 }
@@ -128,6 +132,7 @@ pub struct StreamRelay {
     forwarded: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -157,15 +162,29 @@ impl StreamRelay {
         let forwarded = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
+        let connected = Arc::new(AtomicBool::new(true));
+        let disconnect_timeout = opts.disconnect_timeout;
 
         let out_ref = Arc::clone(&outlet);
         let fwd_ref = Arc::clone(&forwarded);
         let stop_ref = Arc::clone(&stop);
         let run_ref = Arc::clone(&running);
+        let conn_ref = Arc::clone(&connected);
 
         let worker = std::thread::spawn(move || {
             let mut batch: Vec<PackedSample> = Vec::with_capacity(256);
+            let mut disconnected_since: Option<Instant> = None;
             while !stop_ref.load(Ordering::Relaxed) {
+                let is_conn = inlet.is_connected();
+                conn_ref.store(is_conn, Ordering::Relaxed);
+                if !is_conn {
+                    let since = disconnected_since.get_or_insert_with(Instant::now);
+                    if disconnect_timeout.is_some_and(|lim| since.elapsed() >= lim) {
+                        break;
+                    }
+                } else {
+                    disconnected_since = None;
+                }
                 batch.clear();
                 match inlet.pull_chunk_packed(&mut batch, 1024, Duration::from_millis(50)) {
                     Ok(0) => {
@@ -181,6 +200,7 @@ impl StreamRelay {
                     Err(_) => break,
                 }
             }
+            conn_ref.store(false, Ordering::SeqCst);
             run_ref.store(false, Ordering::SeqCst);
         });
 
@@ -192,6 +212,7 @@ impl StreamRelay {
             forwarded,
             stop,
             running,
+            connected,
             worker: Some(worker),
         })
     }
@@ -219,6 +240,11 @@ impl StreamRelay {
     /// True while the relay forwarding thread is running.
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// True while the relay inlet is connected to its source stream.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     /// Number of downstream consumers connected to the relay outlet.
@@ -287,5 +313,30 @@ mod tests {
             .children
             .iter()
             .any(|c| c.name == RELAY_DESC_TAG));
+    }
+
+    #[test]
+    fn relay_stops_after_disconnect_timeout_when_source_exits() {
+        let mut src = StreamInfo::new("RelayDiscTest", "EEG", 1, Format::Float32, 100.0);
+        src.source_id = "relay-disc-01".to_string();
+        let outlet = Outlet::new(src).expect("outlet");
+        let opts = RelayOptions {
+            disconnect_timeout: Some(Duration::from_millis(150)),
+            ..RelayOptions::default()
+        };
+        let relay = StreamRelay::start(outlet.info(), opts).expect("relay");
+        assert!(relay.is_running());
+        assert!(relay.is_connected());
+
+        drop(outlet);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while relay.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !relay.is_running(),
+            "relay must stop after disconnect_timeout"
+        );
+        assert!(!relay.is_connected());
     }
 }

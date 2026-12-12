@@ -459,11 +459,9 @@ impl CompState {
                 out.push(COMP_DEDUCED_TAG);
             } else {
                 out.push(COMP_TIMESTAMP_TAG);
-                let swap = codec.order != ByteOrder::native();
-                let ts_bytes = if swap {
-                    timestamp.to_bits().to_be_bytes()
-                } else {
-                    timestamp.to_bits().to_le_bytes()
+                let ts_bytes = match codec.order {
+                    ByteOrder::Big => timestamp.to_bits().to_be_bytes(),
+                    ByteOrder::Little => timestamp.to_bits().to_le_bytes(),
                 };
                 out.extend_from_slice(&ts_bytes);
             }
@@ -500,10 +498,9 @@ impl CompState {
                 }
                 let mut tb = [0u8; 8];
                 tb.copy_from_slice(&buf[1..9]);
-                let bits = if codec.order != ByteOrder::native() {
-                    u64::from_be_bytes(tb)
-                } else {
-                    u64::from_le_bytes(tb)
+                let bits = match codec.order {
+                    ByteOrder::Big => u64::from_be_bytes(tb),
+                    ByteOrder::Little => u64::from_le_bytes(tb),
                 };
                 (f64::from_bits(bits), 11)
             };
@@ -1447,5 +1444,35 @@ mod tests {
             );
         }
         assert_eq!(pos, wire.len());
+    }
+
+    #[test]
+    fn tcp_sample_round_trips_exact_timestamps_in_little_and_big_endian() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let channels = 16;
+            let codec = Codec::new(Format::Int32, channels, order);
+            let mut enc = CompState::new(Format::Int32, channels);
+            let mut dec = CompState::new(Format::Int32, channels);
+            let mut wire = Vec::new();
+            let mut samples = Vec::new();
+            for i in 0..8 {
+                let vals: Vec<i32> = (0..channels).map(|c| 1000 + i * 2 + c as i32).collect();
+                let ts = 12345.6789 + i as f64 * 0.004;
+                let s = PackedSample::from_i32(ts, &vals);
+                enc.encode_tcp_sample(&codec, &s, ts, &mut wire).unwrap();
+                samples.push(s);
+            }
+            let mut pos = 0;
+            for exp in &samples {
+                let (got, used, _) = dec.decode_tcp_sample(&codec, &wire[pos..]).unwrap();
+                pos += used;
+                assert_eq!(got.timestamp.to_bits(), exp.timestamp.to_bits());
+                assert_eq!(
+                    got.as_numeric_bytes(Format::Int32),
+                    exp.as_numeric_bytes(Format::Int32)
+                );
+            }
+            assert_eq!(pos, wire.len());
+        }
     }
 }

@@ -122,6 +122,9 @@ impl Dejitterer {
     /// forgetting factor at zero, and the filter then returns every timestamp
     /// unchanged.
     pub fn new(t0: f64, srate: f64, halftime: f64) -> Self {
+        if !t0.is_finite() || !srate.is_finite() || !halftime.is_finite() || halftime <= 0.0 {
+            return Dejitterer::default();
+        }
         let mut d = Dejitterer {
             t0: t0 as u32,
             ..Default::default()
@@ -152,7 +155,7 @@ impl Dejitterer {
     /// The operation order matches `src/time_postprocessor.cpp:112-131` line
     /// for line. Do not tidy this function.
     pub fn dejitter(&mut self, t: f64) -> f64 {
-        if !self.smoothing_applicable() {
+        if !t.is_finite() || !self.smoothing_applicable() {
             return t;
         }
 
@@ -528,6 +531,9 @@ impl PostProcessor {
     /// The order is clock sync, then jitter removal, then the clamp
     /// (`src/time_postprocessor.cpp:60-105`).
     pub fn process(&mut self, value: f64, src: &mut impl OffsetSource) -> f64 {
+        if !value.is_finite() {
+            return value;
+        }
         let mut value = value;
 
         if self.options & flags::DRIFT != 0 {
@@ -537,7 +543,10 @@ impl PostProcessor {
                 self.last_value = f64::MIN;
                 self.dejitter = Dejitterer::default();
             }
-            value += src.smooth_correction(value);
+            let off = src.smooth_correction(value);
+            if off.is_finite() {
+                value += off;
+            }
         } else if self.options & flags::CLOCKSYNC != 0 {
             // The offset refreshes every 50 samples, and never more than twice
             // per second. Bit-exact with `src/time_postprocessor.cpp:60-83`.
@@ -545,10 +554,16 @@ impl PostProcessor {
             if self.samples_since_last_clocksync > SAMPLES_BETWEEN_CLOCKSYNCS
                 && src.clock() > self.next_query_time
             {
-                self.last_offset = src.correction();
+                let off = src.correction();
+                if off.is_finite() {
+                    self.last_offset = off;
+                }
                 self.samples_since_last_clocksync = 0;
                 if src.was_reset() {
-                    self.last_offset = src.correction();
+                    let off = src.correction();
+                    if off.is_finite() {
+                        self.last_offset = off;
+                    }
                     self.last_value = f64::MIN;
                     self.dejitter = Dejitterer::default();
                 }
@@ -932,5 +947,17 @@ mod tests {
         // With `flags::DEVICE_DELAY`, the 25 ms delay is subtracted.
         default_pp.set_options(flags::DEVICE_DELAY);
         assert!((default_pp.process(500.025, &mut s) - 500.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn non_finite_timestamp_does_not_poison_dejitterer() {
+        let mut d = Dejitterer::new(100.0, 100.0, 90.0);
+        let t0 = d.dejitter(100.0);
+        assert!(t0.is_finite());
+        assert!(d.dejitter(f64::NAN).is_nan());
+        assert!(d.dejitter(f64::INFINITY).is_infinite());
+        let t1 = d.dejitter(100.01);
+        assert!(t1.is_finite());
+        assert!((t1 - 100.01).abs() < 1e-3);
     }
 }

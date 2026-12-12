@@ -326,9 +326,10 @@ fn run_ws_session(mut reader: TcpStream, shared: Arc<Shared>) -> io::Result<()> 
     let _ = reader.set_read_timeout(Some(Duration::from_millis(100)));
     let next_sub_id = AtomicU32::new(1);
     let mut subs: HashMap<u32, SubHandle> = HashMap::new();
+    let mut frame_reader = WsFrameReader::default();
 
     while !shared.stop.load(Ordering::Relaxed) {
-        let frame = match read_ws_frame(&mut reader, &writer) {
+        let frame = match frame_reader.next_frame(&mut reader, &writer) {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(ref e)
@@ -510,6 +511,7 @@ fn send_ws_binary(writer: &Mutex<TcpStream>, payload: &[u8]) -> io::Result<()> {
 }
 
 /// Decoded RFC 6455 WebSocket message frame.
+#[derive(Debug)]
 struct WsFrame {
     opcode: u8,
     payload: Vec<u8>,
@@ -533,76 +535,173 @@ fn write_ws_frame<W: Write>(out: &mut W, opcode: u8, payload: &[u8]) -> io::Resu
     out.flush()
 }
 
-fn read_ws_frame(reader: &mut TcpStream, writer: &Mutex<TcpStream>) -> io::Result<Option<WsFrame>> {
-    let mut msg_opcode: Option<u8> = None;
-    let mut msg_payload = Vec::new();
-    loop {
-        let mut h = [0u8; 2];
-        reader.read_exact(&mut h)?;
-        let fin = (h[0] & 0x80) != 0;
-        let opcode = h[0] & 0x0F;
-        let masked = (h[1] & 0x80) != 0;
-        let mut len = (h[1] & 0x7F) as u64;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            reader.read_exact(&mut ext)?;
-            len = u16::from_be_bytes(ext) as u64;
-        } else if len == 127 {
-            let mut ext = [0u8; 8];
-            reader.read_exact(&mut ext)?;
-            len = u64::from_be_bytes(ext);
-        }
-        if len as usize > MAX_WS_FRAME || msg_payload.len() + len as usize > MAX_WS_FRAME {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "WebSocket frame too large",
-            ));
-        }
-        let mask_key = if masked {
-            let mut m = [0u8; 4];
-            reader.read_exact(&mut m)?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut data = vec![0u8; len as usize];
-        if !data.is_empty() {
-            reader.read_exact(&mut data)?;
-        }
-        if let Some(m) = mask_key {
-            for (i, b) in data.iter_mut().enumerate() {
-                *b ^= m[i & 3];
+#[derive(Default)]
+struct WsFrameReader {
+    buf: Vec<u8>,
+    msg_opcode: Option<u8>,
+    msg_payload: Vec<u8>,
+}
+
+impl WsFrameReader {
+    fn next_frame(
+        &mut self,
+        reader: &mut TcpStream,
+        writer: &Mutex<TcpStream>,
+    ) -> io::Result<Option<WsFrame>> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(frame) = self.try_take_frame(writer)? {
+                return Ok(frame);
+            }
+            match reader.read(&mut tmp) {
+                Ok(0) => return Ok(None),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    if self.buf.len() > MAX_WS_FRAME + 16 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "WebSocket frame buffer overflow",
+                        ));
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
         }
-        match opcode {
-            0x8 => {
-                // Close frame: echo Close and end session.
-                let _ = write_ws_frame(&mut *writer.lock().unwrap(), 0x8, &[]);
+    }
+
+    /// Try to decode one complete WebSocket frame from `self.buf`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when more bytes are needed.
+    /// - `Ok(Some(None))` on a Close frame.
+    /// - `Ok(Some(Some(frame)))` on a complete data message.
+    fn try_take_frame(&mut self, writer: &Mutex<TcpStream>) -> io::Result<Option<Option<WsFrame>>> {
+        loop {
+            if self.buf.len() < 2 {
                 return Ok(None);
             }
-            0x9 => {
-                // Ping: reply with Pong carrying the same payload.
-                let _ = write_ws_frame(&mut *writer.lock().unwrap(), 0xA, &data);
-                continue;
+            let b0 = self.buf[0];
+            let b1 = self.buf[1];
+            let fin = (b0 & 0x80) != 0;
+            let opcode = b0 & 0x0F;
+            let masked = (b1 & 0x80) != 0;
+            let mut offset = 2usize;
+            let len_u64 = match b1 & 0x7F {
+                126 => {
+                    if self.buf.len() < offset + 2 {
+                        return Ok(None);
+                    }
+                    let v = u16::from_be_bytes([self.buf[offset], self.buf[offset + 1]]) as u64;
+                    offset += 2;
+                    v
+                }
+                127 => {
+                    if self.buf.len() < offset + 8 {
+                        return Ok(None);
+                    }
+                    let v = u64::from_be_bytes([
+                        self.buf[offset],
+                        self.buf[offset + 1],
+                        self.buf[offset + 2],
+                        self.buf[offset + 3],
+                        self.buf[offset + 4],
+                        self.buf[offset + 5],
+                        self.buf[offset + 6],
+                        self.buf[offset + 7],
+                    ]);
+                    offset += 8;
+                    v
+                }
+                v => v as u64,
+            };
+            if len_u64 > MAX_WS_FRAME as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket frame too large",
+                ));
             }
-            0xA => continue, // Pong
-            0x0 => {
-                msg_payload.extend_from_slice(&data);
-                if fin {
-                    return Ok(Some(WsFrame {
-                        opcode: msg_opcode.unwrap_or(0x1),
-                        payload: msg_payload,
-                    }));
+            let len = len_u64 as usize;
+            if self.msg_payload.len().saturating_add(len) > MAX_WS_FRAME {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket message too large",
+                ));
+            }
+            let mask_key = if masked {
+                if self.buf.len() < offset + 4 {
+                    return Ok(None);
+                }
+                let m = [
+                    self.buf[offset],
+                    self.buf[offset + 1],
+                    self.buf[offset + 2],
+                    self.buf[offset + 3],
+                ];
+                offset += 4;
+                Some(m)
+            } else {
+                None
+            };
+            let total = offset + len;
+            if self.buf.len() < total {
+                return Ok(None);
+            }
+            let mut data = self.buf[offset..total].to_vec();
+            self.buf.drain(..total);
+            if let Some(m) = mask_key {
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
                 }
             }
-            other => {
-                msg_opcode = Some(other);
-                msg_payload.extend_from_slice(&data);
-                if fin {
-                    return Ok(Some(WsFrame {
-                        opcode: other,
-                        payload: msg_payload,
-                    }));
+            match opcode {
+                0x8 => {
+                    let _ = write_ws_frame(&mut *writer.lock().unwrap(), 0x8, &[]);
+                    return Ok(Some(None));
+                }
+                0x9 => {
+                    let _ = write_ws_frame(&mut *writer.lock().unwrap(), 0xA, &data);
+                    continue;
+                }
+                0xA => continue,
+                0x0 => {
+                    if self.msg_opcode.is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected WebSocket continuation frame",
+                        ));
+                    }
+                    self.msg_payload.extend_from_slice(&data);
+                    if fin {
+                        let op = self.msg_opcode.take().unwrap();
+                        let payload = std::mem::take(&mut self.msg_payload);
+                        return Ok(Some(Some(WsFrame {
+                            opcode: op,
+                            payload,
+                        })));
+                    }
+                }
+                0x1 | 0x2 => {
+                    if self.msg_opcode.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "interleaved WebSocket data frame",
+                        ));
+                    }
+                    if fin {
+                        return Ok(Some(Some(WsFrame {
+                            opcode,
+                            payload: data,
+                        })));
+                    }
+                    self.msg_opcode = Some(opcode);
+                    self.msg_payload = data;
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported WebSocket opcode",
+                    ));
                 }
             }
         }
@@ -1038,5 +1137,65 @@ mod tests {
         assert_eq!(marker_sample.values[0], Value::Str(b"response_1".to_vec()));
 
         bridge.stop();
+    }
+
+    #[test]
+    fn ws_frame_reader_survives_mid_frame_and_inter_fragment_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            // Frame 1: single text frame split across a >120 ms pause.
+            let payload1 = b"hello world";
+            let mut raw1 = vec![0x81u8, payload1.len() as u8];
+            raw1.extend_from_slice(payload1);
+            client.write_all(&raw1[..4]).unwrap();
+            client.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            client.write_all(&raw1[4..]).unwrap();
+            client.flush().unwrap();
+
+            // Frame 2: two fragments separated by >120 ms pause.
+            let frag1 = b"part-one-";
+            let mut f1 = vec![0x01u8, frag1.len() as u8];
+            f1.extend_from_slice(frag1);
+            client.write_all(&f1).unwrap();
+            client.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            let frag2 = b"part-two";
+            let mut f2 = vec![0x80u8, frag2.len() as u8];
+            f2.extend_from_slice(frag2);
+            client.write_all(&f2).unwrap();
+            client.flush().unwrap();
+        });
+
+        let (mut server, _) = listener.accept().unwrap();
+        let writer = Mutex::new(server.try_clone().unwrap());
+        server
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .unwrap();
+        let mut fr = WsFrameReader::default();
+
+        let mut pull_one = || loop {
+            match fr.next_frame(&mut server, &writer) {
+                Ok(Some(f)) => return f,
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+
+        let m1 = pull_one();
+        assert_eq!(m1.opcode, 0x1);
+        assert_eq!(m1.payload, b"hello world");
+
+        let m2 = pull_one();
+        assert_eq!(m2.opcode, 0x1);
+        assert_eq!(m2.payload, b"part-one-part-two");
+        sender.join().unwrap();
     }
 }

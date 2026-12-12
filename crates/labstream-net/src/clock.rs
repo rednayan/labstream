@@ -88,6 +88,9 @@ pub struct ClockState {
     /// Grows by one for each change of the target. A burst that started
     /// before a change publishes nothing.
     epoch: AtomicU64,
+    /// Serializes `publish_if_epoch`, `reset_offset`, and `retarget` so an
+    /// in-flight burst cannot publish across a reset or target change.
+    mutate_lock: Mutex<()>,
     /// Wakes a caller of [`ClockState::wait`].
     signal: (Mutex<()>, Condvar),
 }
@@ -109,6 +112,7 @@ impl Default for ClockState {
             updates: AtomicU64::new(0),
             target: Mutex::new(None),
             epoch: AtomicU64::new(0),
+            mutate_lock: Mutex::new(()),
             signal: (Mutex::new(()), Condvar::new()),
         }
     }
@@ -213,6 +217,8 @@ impl ClockState {
     /// up only if an offset existed, as in liblsl
     /// (`src/time_receiver.cpp:212-218`).
     pub fn reset_offset(&self) {
+        let _guard = self.mutate_lock.lock().unwrap();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         if self.offset().is_some() {
             self.reset.store(true, Ordering::SeqCst);
         }
@@ -228,6 +234,7 @@ impl ClockState {
     /// A burst that is in progress publishes nothing. liblsl sets the new
     /// address in its recovery callback (`src/time_receiver.cpp:26-33`).
     pub fn retarget(&self, target: SocketAddr) {
+        let _guard = self.mutate_lock.lock().unwrap();
         *self.target.lock().unwrap() = Some(target);
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
@@ -245,10 +252,24 @@ impl ClockState {
 
     #[cfg(test)]
     fn publish(&self, offset: f64, uncertainty: f64) {
-        self.publish_at(crate::clock(), offset, uncertainty);
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        self.publish_if_epoch(epoch, crate::clock(), offset, uncertainty);
     }
 
-    fn publish_at(&self, local_time: f64, offset: f64, uncertainty: f64) {
+    fn publish_if_epoch(
+        &self,
+        expected_epoch: u64,
+        local_time: f64,
+        offset: f64,
+        uncertainty: f64,
+    ) -> bool {
+        if !local_time.is_finite() || !offset.is_finite() || !uncertainty.is_finite() {
+            return false;
+        }
+        let guard = self.mutate_lock.lock().unwrap();
+        if self.epoch.load(Ordering::SeqCst) != expected_epoch {
+            return false;
+        }
         let fit = self
             .drift_model
             .lock()
@@ -262,7 +283,9 @@ impl ClockState {
             .store(uncertainty.to_bits(), Ordering::SeqCst);
         self.have.store(true, Ordering::SeqCst);
         self.updates.fetch_add(1, Ordering::SeqCst);
+        drop(guard);
         self.notify();
+        true
     }
 }
 
@@ -403,15 +426,13 @@ pub fn start(target: SocketAddr, state: Arc<ClockState>, rng: Arc<Mutex<u64>>) {
                     burst.uncertainty()
                 );
             }
-            // A burst that started before a change of target measured the old
-            // source. It publishes nothing.
-            if burst.accepted() >= update_min_probes()
-                && state.epoch.load(Ordering::SeqCst) == epoch
-            {
+            // A burst that started before a change of target or reset measured
+            // the old source. `publish_if_epoch` checks the epoch under lock.
+            if burst.accepted() >= update_min_probes() {
                 if let (Some(o), Some(u), Some(lt)) =
                     (burst.time_offset(), burst.uncertainty(), burst.local_time())
                 {
-                    state.publish_at(lt, o, u);
+                    state.publish_if_epoch(epoch, lt, o, u);
                 }
             }
 
@@ -634,5 +655,23 @@ mod tests {
         assert!(src.was_reset());
         assert_eq!(src.correction(), 7.0, "the value of the new source");
         h.join().unwrap();
+    }
+
+    #[test]
+    fn publish_if_epoch_rejects_stale_epoch_and_non_finite_values() {
+        let s = ClockState::default();
+        let ep0 = s.epoch.load(Ordering::SeqCst);
+        assert!(!s.publish_if_epoch(ep0, 10.0, f64::NAN, 0.001));
+        assert!(!s.publish_if_epoch(ep0, 10.0, 1.0, f64::INFINITY));
+        assert_eq!(s.offset(), None);
+
+        assert!(s.publish_if_epoch(ep0, 10.0, 2.5, 0.001));
+        assert_eq!(s.offset(), Some(2.5));
+
+        s.reset_offset();
+        assert_ne!(s.epoch.load(Ordering::SeqCst), ep0);
+        // Stale epoch from before reset is rejected.
+        assert!(!s.publish_if_epoch(ep0, 11.0, 9.9, 0.001));
+        assert_eq!(s.offset(), None);
     }
 }

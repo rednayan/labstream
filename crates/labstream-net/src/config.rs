@@ -186,6 +186,9 @@ pub struct Config {
     pub base_port: u16,
     /// How many ports the range holds. `ports.PortRange`.
     pub port_range: u16,
+    /// When true, fall back to an operating-system port when every port in the
+    /// range is busy. `ports.AllowRandomPorts`.
+    pub allow_random_ports: bool,
     /// The session that a stream belongs to. `lab.SessionID`.
     pub session_id: String,
     /// Addresses that a resolver always sends to. `lab.KnownPeers`.
@@ -382,6 +385,7 @@ impl Config {
             multicast_port: ini.int("ports.MulticastPort", 16571) as u16,
             base_port: ini.int("ports.BasePort", 16572) as u16,
             port_range: ini.int("ports.PortRange", 32) as u16,
+            allow_random_ports: ini.flag("ports.AllowRandomPorts", true),
             session_id: ini.text("lab.SessionID", "default"),
             known_peers: ini.set("lab.KnownPeers", "{}"),
             features: ini.set(
@@ -416,6 +420,13 @@ impl Config {
             source: source.to_string(),
         }
     }
+}
+
+/// Iterate `count` ports starting at `base` without overflowing `u16`.
+pub(crate) fn port_range_iter(base: u16, count: u16) -> impl Iterator<Item = u16> {
+    let start = u32::from(base);
+    let end = (start + u32::from(count)).min(65_536);
+    (start..end).map(|p| p as u16)
 }
 
 /// A file name that an application set before the first use.
@@ -670,5 +681,18 @@ mod tests {
             Config::from_ini(&sub, "test").fallback_discovery,
             FallbackDiscovery::Subnet
         );
+    }
+
+    #[test]
+    fn port_range_iter_avoids_u16_overflow_and_allow_random_ports_parses() {
+        let ports: Vec<u16> = port_range_iter(65_530, 32).collect();
+        assert_eq!(ports, vec![65_530, 65_531, 65_532, 65_533, 65_534, 65_535]);
+        assert!(port_range_iter(16_572, 0).next().is_none());
+
+        assert!(Config::default().allow_random_ports);
+        let off = Ini::parse("[ports]\nAllowRandomPorts = 0\n").expect("a file");
+        assert!(!Config::from_ini(&off, "test").allow_random_ports);
+        let on = Ini::parse("[ports]\nAllowRandomPorts = 1\n").expect("a file");
+        assert!(Config::from_ini(&on, "test").allow_random_ports);
     }
 }

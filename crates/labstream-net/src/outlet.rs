@@ -7,7 +7,7 @@ use crate::{clock, config};
 use labstream_proto::discovery;
 use labstream_proto::features;
 use labstream_proto::header::parse_block;
-use labstream_proto::negotiate::{negotiate, FeedRequest, Outcome, ServerStream, LITTLE};
+use labstream_proto::negotiate::{negotiate, FeedRequest, Outcome, ServerStream, BIG, LITTLE};
 use labstream_proto::seq::Numbering;
 use labstream_proto::timesync;
 use labstream_wire::{Codec, PackedSample, Sample, TEST_PATTERN_OFFSETS};
@@ -503,6 +503,43 @@ fn any_address(v6: bool) -> std::net::IpAddr {
     }
 }
 
+fn bind_tcp_socket(v6: bool, port: u16) -> std::io::Result<TcpListener> {
+    let addr = SocketAddr::new(any_address(v6), port);
+    let sock = socket2::Socket::new(
+        if v6 {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        },
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    if v6 {
+        sock.set_only_v6(true)?;
+    }
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    Ok(sock.into())
+}
+
+fn bind_udp_socket(v6: bool, port: u16) -> std::io::Result<UdpSocket> {
+    let addr = SocketAddr::new(any_address(v6), port);
+    let sock = socket2::Socket::new(
+        if v6 {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        },
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    if v6 {
+        sock.set_only_v6(true)?;
+    }
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
 /// Bind the first free port of the range, for one protocol.
 ///
 /// liblsl walks the same range and then falls back to a port that the
@@ -510,10 +547,15 @@ fn any_address(v6: bool) -> std::net::IpAddr {
 /// (`src/socket_utils.cpp:6-25`).
 fn bind_tcp_in_range(v6: bool) -> std::io::Result<TcpListener> {
     let cfg = config::get();
-    let host = any_address(v6);
     let mut last = None;
-    for p in cfg.base_port..cfg.base_port + cfg.port_range {
-        match TcpListener::bind((host, p)) {
+    for p in config::port_range_iter(cfg.base_port, cfg.port_range) {
+        match bind_tcp_socket(v6, p) {
+            Ok(l) => return Ok(l),
+            Err(e) => last = Some(e),
+        }
+    }
+    if cfg.allow_random_ports {
+        match bind_tcp_socket(v6, 0) {
             Ok(l) => return Ok(l),
             Err(e) => last = Some(e),
         }
@@ -523,20 +565,26 @@ fn bind_tcp_in_range(v6: bool) -> std::io::Result<TcpListener> {
 
 fn bind_udp_in_range(v6: bool) -> std::io::Result<UdpSocket> {
     let cfg = config::get();
-    let host = any_address(v6);
     let mut last = None;
-    for p in cfg.base_port..cfg.base_port + cfg.port_range {
-        match UdpSocket::bind((host, p)) {
-            Ok(s) => {
-                // Joining with the unspecified address lets the kernel pick one
-                // interface. It can pick the loopback, which carries no
-                // multicast, and the outlet is then invisible.
-                join_groups(&s, v6);
-                if !v6 {
-                    let _ = s.set_broadcast(true);
-                }
-                return Ok(s);
-            }
+    let finish = |s: UdpSocket| {
+        // Joining with the unspecified address lets the kernel pick one
+        // interface. It can pick the loopback, which carries no
+        // multicast, and the outlet is then invisible.
+        join_groups(&s, v6);
+        if !v6 {
+            let _ = s.set_broadcast(true);
+        }
+        s
+    };
+    for p in config::port_range_iter(cfg.base_port, cfg.port_range) {
+        match bind_udp_socket(v6, p) {
+            Ok(s) => return Ok(finish(s)),
+            Err(e) => last = Some(e),
+        }
+    }
+    if cfg.allow_random_ports {
+        match bind_udp_socket(v6, 0) {
+            Ok(s) => return Ok(finish(s)),
             Err(e) => last = Some(e),
         }
     }
@@ -564,6 +612,17 @@ fn bind_multicast_port(v6: bool) -> std::io::Result<UdpSocket> {
         Some(socket2::Protocol::UDP),
     )?;
     sock.set_reuse_address(true)?;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let _ = sock.set_reuse_port(true);
+    }
     if v6 {
         // A socket that also accepts IPv4 would take the port from the IPv4
         // responder, and one of the two families would go unanswered.
@@ -769,7 +828,12 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
     };
 
     let (headers, _) = parse_block(&buf[nl + 1..]).unwrap_or_default();
-    let mut srv = ServerStream::new(&info.uid, info.format, LITTLE, ENDIAN_PERFORMANCE);
+    let native_order = if cfg!(target_endian = "little") {
+        LITTLE
+    } else {
+        BIG
+    };
+    let mut srv = ServerStream::new(&info.uid, info.format, native_order, ENDIAN_PERFORMANCE);
     if info.format == labstream_wire::Format::String {
         srv.channel_bytes = 0;
     }
@@ -1736,6 +1800,33 @@ impl Outlet {
         if samples.is_empty() {
             return;
         }
+        for s in &mut samples {
+            s.timestamp = self.stamp(s.timestamp);
+        }
+        self.push_samples_packed_raw(samples);
+    }
+
+    /// Send several [`PackedSample`]s that share one end timestamp, taking
+    /// ownership of `samples`.
+    pub fn push_chunk_owned_packed(&self, mut samples: Vec<PackedSample>, timestamp: f64) {
+        if samples.is_empty() {
+            return;
+        }
+        let first = self.chunk_first_timestamp(samples.len(), timestamp);
+        for (k, s) in samples.iter_mut().enumerate() {
+            s.timestamp = if k == 0 {
+                first
+            } else {
+                labstream_wire::DEDUCED_TIMESTAMP
+            };
+        }
+        self.push_samples_packed_raw(samples);
+    }
+
+    fn push_samples_packed_raw(&self, mut samples: Vec<PackedSample>) {
+        if samples.is_empty() {
+            return;
+        }
         if samples.iter().any(|s| s.format() != self.info.format) {
             samples = samples
                 .into_iter()
@@ -1744,9 +1835,6 @@ impl Outlet {
             if samples.is_empty() {
                 return;
             }
-        }
-        for s in &mut samples {
-            s.timestamp = self.stamp(s.timestamp);
         }
         if self.shared.sync_mode {
             write_blocking_many_packed(&self.shared, &samples);
@@ -1757,24 +1845,18 @@ impl Outlet {
 
     /// Compute the timestamp of the first sample in a chunk of `count` samples.
     fn chunk_first_timestamp(&self, count: usize, timestamp: f64) -> f64 {
-        let mut first = if timestamp == 0.0 {
-            crate::clock()
-        } else {
-            timestamp
-        };
-        if self.info.nominal_srate != 0.0 && count > 1 {
-            first -= (count - 1) as f64 / self.info.nominal_srate;
-        }
-        first
+        chunk_first_timestamp_with(
+            self.info.nominal_srate,
+            count,
+            timestamp,
+            config::get().force_default_timestamps,
+            crate::clock(),
+        )
     }
 
     /// Apply the two timestamp rules of [`Outlet::push`].
     fn stamp(&self, t: f64) -> f64 {
-        if config::get().force_default_timestamps || t == 0.0 {
-            clock()
-        } else {
-            t
-        }
+        stamp_with(t, config::get().force_default_timestamps, clock)
     }
 
     /// Send several samples that share one timestamp. SPEC.md 9.2.
@@ -1806,7 +1888,7 @@ impl Outlet {
                 PackedSample::from_sample(s).with_timestamp(t)
             })
             .collect();
-        self.push_samples_packed(block);
+        self.push_samples_packed_raw(block);
     }
 
     /// Send several [`PackedSample`]s that share one end timestamp.
@@ -1827,7 +1909,7 @@ impl Outlet {
                 s.with_timestamp(t)
             })
             .collect();
-        self.push_samples_packed(block);
+        self.push_samples_packed_raw(block);
     }
 
     /// Send a flat interleaved chunk of `f32` channel values sharing `timestamp`.
@@ -1879,7 +1961,35 @@ impl Outlet {
                 pack(t, row)
             })
             .collect();
-        self.push_samples_packed(block);
+        self.push_samples_packed_raw(block);
+    }
+}
+
+fn chunk_first_timestamp_with(
+    srate: f64,
+    count: usize,
+    timestamp: f64,
+    force_default: bool,
+    now: f64,
+) -> f64 {
+    let mut first = if force_default || timestamp == 0.0 {
+        now
+    } else {
+        timestamp
+    };
+    if srate != 0.0 && count > 1 {
+        first -= (count - 1) as f64 / srate;
+    }
+    first
+}
+
+fn stamp_with(t: f64, force_default: bool, now: impl FnOnce() -> f64) -> f64 {
+    if t == labstream_wire::DEDUCED_TIMESTAMP {
+        t
+    } else if force_default || t == 0.0 {
+        now()
+    } else {
+        t
     }
 }
 
@@ -2339,6 +2449,36 @@ mod tests {
             if v == 600 {
                 assert_ne!(wire, labstream_wire::DEDUCED_TIMESTAMP);
             }
+        }
+    }
+
+    #[test]
+    fn force_default_timestamps_stamps_chunk_end_and_keeps_deduced() {
+        let first = chunk_first_timestamp_with(100.0, 5, 999.0, true, 50.0);
+        assert!((first - 49.96).abs() < 1e-12);
+        let kept = chunk_first_timestamp_with(100.0, 5, 999.0, false, 50.0);
+        assert!((kept - 998.96).abs() < 1e-12);
+
+        assert_eq!(
+            stamp_with(labstream_wire::DEDUCED_TIMESTAMP, true, || 50.0),
+            labstream_wire::DEDUCED_TIMESTAMP
+        );
+        assert_eq!(stamp_with(999.0, true, || 50.0), 50.0);
+        assert_eq!(stamp_with(0.0, false, || 50.0), 50.0);
+        assert_eq!(stamp_with(999.0, false, || 50.0), 999.0);
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_sockets_bind_the_same_port_without_collision() {
+        let v4_tcp = bind_tcp_socket(V4, 0).expect("bind IPv4 TCP");
+        let port = v4_tcp.local_addr().unwrap().port();
+        if let Ok(v6_tcp) = bind_tcp_socket(V6, port) {
+            assert_eq!(v6_tcp.local_addr().unwrap().port(), port);
+        }
+        let v4_udp = bind_udp_socket(V4, 0).expect("bind IPv4 UDP");
+        let uport = v4_udp.local_addr().unwrap().port();
+        if let Ok(v6_udp) = bind_udp_socket(V6, uport) {
+            assert_eq!(v6_udp.local_addr().unwrap().port(), uport);
         }
     }
 }

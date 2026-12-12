@@ -823,11 +823,10 @@ impl std::error::Error for Error {}
 // ---------------------------------------------------------------------------
 
 macro_rules! put {
-    ($out:expr, $v:expr, $swap:expr) => {{
-        let b = if $swap {
-            $v.to_be_bytes()
-        } else {
-            $v.to_le_bytes()
+    ($out:expr, $v:expr, $order:expr) => {{
+        let b = match $order {
+            ByteOrder::Big => $v.to_be_bytes(),
+            ByteOrder::Little => $v.to_le_bytes(),
         };
         $out.extend_from_slice(&b);
     }};
@@ -854,23 +853,21 @@ impl Codec {
             out.push(TAG_DEDUCED_TIMESTAMP);
         } else {
             out.push(TAG_TRANSMITTED_TIMESTAMP);
-            // The timestamp always swaps with the connection, because it is
+            // The timestamp always uses the wire byte order, because it is
             // eight bytes wide. The format width does not apply to it.
-            let swap = self.order != ByteOrder::native();
-            put!(out, s.timestamp.to_bits(), swap);
+            put!(out, s.timestamp.to_bits(), self.order);
         }
 
-        let swap = self.swaps();
         for v in &s.values {
             match (self.format, v) {
-                (Format::Float32, Value::F32(x)) => put!(out, x.to_bits(), swap),
-                (Format::Double64, Value::F64(x)) => put!(out, x.to_bits(), swap),
-                (Format::Int32, Value::I32(x)) => put!(out, x, swap),
-                (Format::Int16, Value::I16(x)) => put!(out, x, swap),
+                (Format::Float32, Value::F32(x)) => put!(out, x.to_bits(), self.order),
+                (Format::Double64, Value::F64(x)) => put!(out, x.to_bits(), self.order),
+                (Format::Int32, Value::I32(x)) => put!(out, x, self.order),
+                (Format::Int16, Value::I16(x)) => put!(out, x, self.order),
                 (Format::Int8, Value::I8(x)) => out.push(*x as u8),
-                (Format::Int64, Value::I64(x)) => put!(out, x, swap),
+                (Format::Int64, Value::I64(x)) => put!(out, x, self.order),
                 (Format::String, Value::Str(b)) => {
-                    encode_string_len(b.len(), swap, out);
+                    encode_string_len(b.len(), self.order, out);
                     out.extend_from_slice(b);
                 }
                 _ => return Err(Error::FormatMismatch),
@@ -915,8 +912,7 @@ impl Codec {
             out.push(TAG_DEDUCED_TIMESTAMP);
         } else {
             out.push(TAG_TRANSMITTED_TIMESTAMP);
-            let swap = self.order != ByteOrder::native();
-            put!(out, timestamp.to_bits(), swap);
+            put!(out, timestamp.to_bits(), self.order);
         }
 
         let swap = self.swaps();
@@ -942,7 +938,7 @@ impl Codec {
             }
             (Format::String, PackedValues::Strings(list)) => {
                 for b in list.iter() {
-                    encode_string_len(b.len(), swap, out);
+                    encode_string_len(b.len(), self.order, out);
                     out.extend_from_slice(b);
                 }
                 Ok(())
@@ -956,16 +952,16 @@ impl Codec {
 ///
 /// The encoder writes the widths 1, 4, and 8 only. It never writes 2. The
 /// decoder still accepts 2. SPEC.md 7.3 explains why that matters.
-fn encode_string_len(len: usize, swap: bool, out: &mut Vec<u8>) {
+fn encode_string_len(len: usize, order: ByteOrder, out: &mut Vec<u8>) {
     if len <= 0xFF {
         out.push(1);
         out.push(len as u8);
     } else if len <= 0xFFFF_FFFF {
         out.push(4);
-        put!(out, (len as u32), swap);
+        put!(out, (len as u32), order);
     } else {
         out.push(8);
-        put!(out, (len as u64), swap);
+        put!(out, (len as u64), order);
     }
 }
 
@@ -999,15 +995,14 @@ impl<'a> Reader<'a> {
 }
 
 macro_rules! get {
-    ($r:expr, $t:ty, $swap:expr) => {{
+    ($r:expr, $t:ty, $order:expr) => {{
         const N: usize = core::mem::size_of::<$t>();
         let s = $r.take(N)?;
         let mut a = [0u8; N];
         a.copy_from_slice(s);
-        if $swap {
-            <$t>::from_be_bytes(a)
-        } else {
-            <$t>::from_le_bytes(a)
+        match $order {
+            ByteOrder::Big => <$t>::from_be_bytes(a),
+            ByteOrder::Little => <$t>::from_le_bytes(a),
         }
     }};
 }
@@ -1025,19 +1020,15 @@ impl Codec {
         let tag = r.byte()?;
         let timestamp = match tag {
             TAG_DEDUCED_TIMESTAMP => DEDUCED_TIMESTAMP,
-            TAG_TRANSMITTED_TIMESTAMP => {
-                let swap = self.order != ByteOrder::native();
-                f64::from_bits(get!(r, u64, swap))
-            }
+            TAG_TRANSMITTED_TIMESTAMP => f64::from_bits(get!(r, u64, self.order)),
             other => return Err(Error::BadTag(other)),
         };
 
-        let swap = self.swaps();
         let mut values = Vec::with_capacity(self.channels);
         for _ in 0..self.channels {
             values.push(match self.format {
                 Format::Float32 => {
-                    let mut bits = get!(r, u32, swap);
+                    let mut bits = get!(r, u32, self.order);
                     // Suppression runs after the byte order conversion.
                     // SPEC.md 7.4, `src/sample.cpp:267-280`.
                     if self.suppress_subnormals && bits != 0 && (bits & 0x7fff_ffff) <= 0x007f_ffff
@@ -1047,7 +1038,7 @@ impl Codec {
                     Value::F32(f32::from_bits(bits))
                 }
                 Format::Double64 => {
-                    let mut bits = get!(r, u64, swap);
+                    let mut bits = get!(r, u64, self.order);
                     if self.suppress_subnormals
                         && bits != 0
                         && (bits & 0x7fff_ffff_ffff_ffff) <= 0x000f_ffff_ffff_ffff
@@ -1056,12 +1047,12 @@ impl Codec {
                     }
                     Value::F64(f64::from_bits(bits))
                 }
-                Format::Int32 => Value::I32(get!(r, i32, swap)),
-                Format::Int16 => Value::I16(get!(r, i16, swap)),
+                Format::Int32 => Value::I32(get!(r, i32, self.order)),
+                Format::Int16 => Value::I16(get!(r, i16, self.order)),
                 Format::Int8 => Value::I8(r.byte()? as i8),
-                Format::Int64 => Value::I64(get!(r, i64, swap)),
+                Format::Int64 => Value::I64(get!(r, i64, self.order)),
                 Format::String => {
-                    let len = decode_string_len(&mut r, swap)?;
+                    let len = decode_string_len(&mut r, self.order)?;
                     Value::Str(r.take(len)?.to_vec())
                 }
                 Format::Undefined => return Err(Error::UndefinedFormat),
@@ -1082,10 +1073,7 @@ impl Codec {
         let tag = r.byte()?;
         let timestamp = match tag {
             TAG_DEDUCED_TIMESTAMP => DEDUCED_TIMESTAMP,
-            TAG_TRANSMITTED_TIMESTAMP => {
-                let swap = self.order != ByteOrder::native();
-                f64::from_bits(get!(r, u64, swap))
-            }
+            TAG_TRANSMITTED_TIMESTAMP => f64::from_bits(get!(r, u64, self.order)),
             other => return Err(Error::BadTag(other)),
         };
 
@@ -1102,10 +1090,9 @@ impl Codec {
                 match self.format {
                     Format::Float32 => {
                         for c in raw.chunks_exact(4) {
-                            let mut bits = if swap {
-                                u32::from_be_bytes([c[0], c[1], c[2], c[3]])
-                            } else {
-                                u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                            let mut bits = match self.order {
+                                ByteOrder::Big => u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+                                ByteOrder::Little => u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
                             };
                             if self.suppress_subnormals
                                 && bits != 0
@@ -1118,10 +1105,13 @@ impl Codec {
                     }
                     Format::Double64 => {
                         for c in raw.chunks_exact(8) {
-                            let mut bits = if swap {
-                                u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                            } else {
-                                u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                            let mut bits = match self.order {
+                                ByteOrder::Big => u64::from_be_bytes([
+                                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                                ]),
+                                ByteOrder::Little => u64::from_le_bytes([
+                                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                                ]),
                             };
                             if self.suppress_subnormals
                                 && bits != 0
@@ -1154,7 +1144,7 @@ impl Codec {
 
         let mut strings = Vec::with_capacity(self.channels);
         for _ in 0..self.channels {
-            let len = decode_string_len(&mut r, swap)?;
+            let len = decode_string_len(&mut r, self.order)?;
             strings.push(r.take(len)?.to_vec());
         }
         Ok((PackedSample::from_strings(timestamp, strings), r.pos))
@@ -1188,13 +1178,13 @@ impl Codec {
 ///
 /// The decoder accepts the width 2. No liblsl outlet writes it.
 /// SPEC.md 7.3, `src/sample.cpp:251`.
-fn decode_string_len(r: &mut Reader<'_>, swap: bool) -> Result<usize, Error> {
+fn decode_string_len(r: &mut Reader<'_>, order: ByteOrder) -> Result<usize, Error> {
     let width = r.byte()?;
     let len: u64 = match width {
         1 => r.byte()? as u64,
-        2 => get!(r, u16, swap) as u64,
-        4 => get!(r, u32, swap) as u64,
-        8 => get!(r, u64, swap),
+        2 => get!(r, u16, order) as u64,
+        4 => get!(r, u32, order) as u64,
+        8 => get!(r, u64, order),
         other => return Err(Error::BadLengthWidth(other)),
     };
     usize::try_from(len).map_err(|_| Error::LengthTooLarge)

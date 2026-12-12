@@ -17,6 +17,9 @@ const TAG_CLOCK_OFFSET: u16 = 4;
 const TAG_BOUNDARY: u16 = 5;
 const TAG_STREAM_FOOTER: u16 = 6;
 
+const MAX_XDF_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_XDF_CHANNELS: usize = 65_536;
+
 /// One decoded stream from an XDF file.
 #[derive(Debug, Clone)]
 pub struct XdfStream {
@@ -76,10 +79,22 @@ pub fn read_reader<R: Read>(mut r: R) -> io::Result<XdfFile> {
                 format!("XDF chunk too short ({chunk_len} bytes)"),
             ));
         }
+        if chunk_len > MAX_XDF_CHUNK_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("XDF chunk too large ({chunk_len} bytes)"),
+            ));
+        }
         let len_usize = usize::try_from(chunk_len)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XDF chunk length overflow"))?;
-        let mut payload = vec![0u8; len_usize];
-        r.read_exact(&mut payload)?;
+        let mut payload = Vec::with_capacity(len_usize.min(64 * 1024));
+        r.by_ref().take(chunk_len).read_to_end(&mut payload)?;
+        if payload.len() != len_usize {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated XDF chunk",
+            ));
+        }
 
         let tag = u16::from_le_bytes([payload[0], payload[1]]);
         let body = &payload[2..];
@@ -101,6 +116,15 @@ pub fn read_reader<R: Read>(mut r: R) -> io::Result<XdfFile> {
                         format!("invalid StreamHeader XML for stream {sid}: {e}"),
                     )
                 })?;
+                if info.channel_count as usize > MAX_XDF_CHANNELS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "XDF stream {sid} channel_count {} exceeds limit",
+                            info.channel_count
+                        ),
+                    ));
+                }
                 builders.insert(
                     sid,
                     Builder {
@@ -141,8 +165,15 @@ pub fn read_reader<R: Read>(mut r: R) -> io::Result<XdfFile> {
                 let mut cur = &body[4..];
                 let num_samples = read_varlen_slice(&mut cur)?;
                 let ch_count = b.info.channel_count as usize;
+                if ch_count > MAX_XDF_CHANNELS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "XDF channel_count exceeds limit",
+                    ));
+                }
                 let format = b.info.format;
                 let srate = b.info.nominal_srate;
+                let min_sample_bytes = ch_count.saturating_mul(format.width().unwrap_or(1));
 
                 for _ in 0..num_samples {
                     let ts_bytes = read_u8_slice(&mut cur)?;
@@ -162,6 +193,12 @@ pub fn read_reader<R: Read>(mut r: R) -> io::Result<XdfFile> {
                     };
                     b.last_ts = Some(ts);
 
+                    if cur.len() < min_sample_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated XDF sample",
+                        ));
+                    }
                     let mut values = Vec::with_capacity(ch_count);
                     for _ in 0..ch_count {
                         values.push(read_value_slice(&mut cur, format)?);
@@ -290,7 +327,9 @@ fn read_value_slice(cur: &mut &[u8], format: Format) -> io::Result<Value> {
             ])))
         }
         Format::String => {
-            let len = read_varlen_slice(cur)? as usize;
+            let len = usize::try_from(read_varlen_slice(cur)?).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "XDF string length overflow")
+            })?;
             let bytes = read_exact_slice(cur, len)?;
             Ok(Value::Str(bytes.to_vec()))
         }
@@ -507,5 +546,35 @@ mod tests {
                 s.info.name
             );
         }
+    }
+
+    #[test]
+    fn rejects_unbounded_xdf_chunk_and_channel_allocations() {
+        // 100 GiB chunk_len in a 13-byte buffer returns InvalidData without OOM.
+        let mut huge = Vec::from(&b"XDF:"[..]);
+        huge.push(8);
+        huge.extend_from_slice(&(100u64 * 1024 * 1024 * 1024).to_le_bytes());
+        let err = read_reader(&huge[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Short file claiming a 50 MiB chunk returns UnexpectedEof without allocating 50 MiB.
+        let mut truncated = Vec::from(&b"XDF:"[..]);
+        truncated.push(4);
+        truncated.extend_from_slice(&(50u32 * 1024 * 1024).to_le_bytes());
+        truncated.extend_from_slice(&TAG_FILE_HEADER.to_le_bytes());
+        let err = read_reader(&truncated[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // StreamHeader with 1_000_000_000 channels returns InvalidData without OOM.
+        let mut bad_ch = Vec::from(&b"XDF:"[..]);
+        let xml = "<?xml version=\"1.0\"?><info><name>Bad</name><type>EEG</type>\
+            <channel_count>1000000000</channel_count><channel_format>float32</channel_format>\
+            <nominal_srate>100</nominal_srate><version>1.1</version><uid>u-bad</uid></info>";
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(xml.as_bytes());
+        push_chunk(&mut bad_ch, TAG_STREAM_HEADER, &body);
+        let err = read_reader(&bad_ch[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

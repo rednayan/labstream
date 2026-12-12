@@ -208,9 +208,10 @@ impl TopMonitor {
             }
         }
 
-        // Remove streams that ended and are no longer announced on the network.
-        self.tracked
-            .retain(|uid, t| !t.inlet.is_finished() || visible_uids.contains(uid));
+        // Remove streams that ended or disconnected and are no longer announced.
+        self.tracked.retain(|uid, t| {
+            (!t.inlet.is_finished() && t.inlet.is_connected()) || visible_uids.contains(uid)
+        });
 
         let mut rows = Vec::with_capacity(self.tracked.len());
         for (uid, t) in &mut self.tracked {

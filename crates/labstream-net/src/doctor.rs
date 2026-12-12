@@ -132,7 +132,7 @@ impl Report {
             "  ports:     multicast {}, unicast {}..{}\n",
             self.multicast_port,
             self.base_port,
-            self.base_port + self.port_range
+            (u32::from(self.base_port) + u32::from(self.port_range)).min(65_536)
         ));
         if !self.known_peers.is_empty() {
             out.push_str(&format!("  peers:     {}\n", self.known_peers.join(", ")));
@@ -804,12 +804,16 @@ fn check_peer(peer: &str, query: &str, window: Duration) -> (Check, Vec<(StreamI
             cause: Some(format!(
                 "UDP ports {}-{} are blocked to {peer}, while TCP works",
                 cfg.multicast_port,
-                cfg.base_port + cfg.port_range - 1
+                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
+                    .saturating_sub(1)
+                    .min(65_535)
             )),
             fix: Some(format!(
                 "add {peer} to lab.KnownPeers in lsl_api.cfg, or open UDP ports {}-{}",
                 cfg.multicast_port,
-                cfg.base_port + cfg.port_range - 1
+                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
+                    .saturating_sub(1)
+                    .min(65_535)
             )),
         }
     } else {
@@ -820,12 +824,16 @@ fn check_peer(peer: &str, query: &str, window: Duration) -> (Check, Vec<(StreamI
             cause: Some(format!(
                 "{peer} is unreachable, a firewall blocks ports {}-{}, no outlet runs, or SessionID differs",
                 cfg.multicast_port,
-                cfg.base_port + cfg.port_range - 1
+                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
+                    .saturating_sub(1)
+                    .min(65_535)
             )),
             fix: Some(format!(
                 "make sure that {peer} answers ping and allows TCP/UDP ports {}-{}",
                 cfg.multicast_port,
-                cfg.base_port + cfg.port_range - 1
+                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
+                    .saturating_sub(1)
+                    .min(65_535)
             )),
         }
     };
@@ -853,7 +861,7 @@ fn probe_peer_split_udp(
     let qid = crate::make_query_id();
     let msg = discovery::build_query(query, local.port(), &qid);
     let _ = tx.send_to(&msg, (peer, multicast_port));
-    for p in base_port..base_port + port_range {
+    for p in config::port_range_iter(base_port, port_range) {
         let _ = tx.send_to(&msg, (peer, p));
     }
     let mut out = Vec::new();
