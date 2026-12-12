@@ -155,6 +155,14 @@ fn a_description_that_disagrees_with_itself_does_not_build() {
         .channel_labels(["a", "b"])
         .build();
     assert!(bad.is_err(), "8 channels with 2 labels must not build");
+
+    for bad_rate in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let res = StreamInfo::builder("BadRate", "EEG", Format::Float32)
+            .channel_count(1)
+            .rate(bad_rate)
+            .build();
+        assert!(res.is_err(), "rate {bad_rate} must not build");
+    }
 }
 
 #[test]

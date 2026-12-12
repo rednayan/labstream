@@ -336,6 +336,10 @@ fn deliver_into(
     }
     sync_lost_to_tracker(s);
     s.reorder.drain(out);
+    if let Some(exp) = s.reorder.expected() {
+        s.requests
+            .retain(|&(from, count)| from.saturating_add(count as u64) > exp);
+    }
     if !out.is_empty() {
         let first_ts = out[0].timestamp;
         let last_ts = out[out.len() - 1].timestamp;
@@ -643,5 +647,54 @@ mod tests {
         assert_eq!(sock.tcp_keepalive_time().unwrap(), crate::keepalive::IDLE);
         assert!(sock.keepalive().unwrap());
         d.close();
+    }
+
+    #[test]
+    fn deliver_prunes_obsolete_resend_requests() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            eprintln!("no local network; skipping");
+            return;
+        };
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let queue = SampleQueue::new(16);
+        let lost = std::sync::atomic::AtomicU64::new(0);
+        let mut s = State {
+            reorder: Reorder::new(),
+            meter: LossMeter::new(),
+            tcp: stream,
+            requests: vec![(0, 2), (2, 2), (5, 3)],
+            started: true,
+            on_udp: true,
+            asked_tcp: false,
+            heard: true,
+            closed: false,
+            begin: Instant::now(),
+            last_datagram: Instant::now(),
+            last_sample_ts: None,
+            last_latency_update: None,
+            period: 0.01,
+            window_start: Instant::now(),
+            window_datagrams: 0,
+            window_first: None,
+            bad_windows: 0,
+            base_lost: 0,
+            recorded_lost: 0,
+            stored_lost: 0,
+            pending_skip: 0,
+            has_pending_gap: false,
+            window_lost: 0,
+            resend_until: None,
+            gaps: Arc::new(Mutex::new(GapTracker::new())),
+            latency: Arc::new(LatencyProbe::default()),
+        };
+        s.reorder.start(0);
+        for n in 0..4u64 {
+            s.reorder
+                .insert(n, PackedSample::from_f32(n as f64, &[1.0]));
+        }
+        let mut out = Vec::new();
+        deliver_into(&mut s, &mut out, &queue, &lost, Instant::now());
+        assert_eq!(s.reorder.expected(), Some(4));
+        assert_eq!(s.requests, vec![(5, 3)]);
     }
 }

@@ -15,6 +15,8 @@ pub struct StreamInfo {
     pub format: Format,
     /// The nominal rate. Zero means an irregular rate.
     pub nominal_srate: f64,
+    /// The protocol version, multiplied by 100 (for example `110` for 1.10).
+    pub version: i32,
     /// The source identifier. An empty value blocks automatic recovery.
     pub source_id: String,
     /// The session identifier. A resolver query always tests this field.
@@ -108,6 +110,7 @@ impl StreamInfo {
             channel_count,
             format,
             nominal_srate: srate,
+            version: crate::config::get().use_protocol_version,
             source_id: String::new(),
             // The session identifier arrives when the stream is published, not
             // when the description is built. `src/tcp_server.cpp:328` sets it
@@ -171,7 +174,10 @@ impl StreamInfo {
         ));
         out.push_str(&field("source_id", escape(&self.source_id)));
         out.push_str(&field("nominal_srate", show_point_16(self.nominal_srate)));
-        out.push_str(&field("version", "1.100000000000000".to_string()));
+        out.push_str(&field(
+            "version",
+            show_point_16(self.version as f64 / 100.0),
+        ));
         out.push_str(&field("created_at", show_point_16(self.created_at)));
         out.push_str(&field("uid", escape(&self.uid)));
         out.push_str(&field("session_id", escape(&self.session_id)));
@@ -197,6 +203,11 @@ impl StreamInfo {
             channel_count: s.channel_count,
             format: format_from_name(&s.channel_format)?,
             nominal_srate: s.nominal_srate,
+            version: xml_tag_text(xml, "version")
+                .and_then(|v| stod(&v).ok())
+                .map(|v| (v * 100.0 + 1e-9).floor() as i32)
+                .filter(|&v| v > 0)
+                .unwrap_or(110),
             source_id: s.source_id,
             session_id: xml_tag_text(xml, "session_id").unwrap_or_else(|| "default".to_string()),
             hostname: s.hostname,
@@ -254,7 +265,8 @@ impl StreamInfo {
         let fmt = text("channel_format");
         let format =
             format_from_name(&fmt).ok_or_else(|| format!("Invalid channel format {fmt}"))?;
-        if (stod(&text("version"))? * 100.0) as i32 <= 0 {
+        let version = (stod(&text("version"))? * 100.0 + 1e-9).floor() as i32;
+        if version <= 0 {
             return Err("The version of the given stream info is invalid.".into());
         }
         let created_at = stod(&text("created_at"))?;
@@ -269,6 +281,7 @@ impl StreamInfo {
             channel_count,
             format,
             nominal_srate,
+            version,
             source_id: text("source_id"),
             session_id: text("session_id"),
             hostname: text("hostname"),
@@ -305,7 +318,7 @@ impl StreamInfo {
         put("channel_format", format_name(self.format).to_string());
         put("source_id", self.source_id.clone());
         put("nominal_srate", show_point_16(self.nominal_srate));
-        put("version", "1.100000000000000".to_string());
+        put("version", show_point_16(self.version as f64 / 100.0));
         put("created_at", show_point_16(self.created_at));
         put("uid", self.uid.clone());
         put("session_id", self.session_id.clone());
@@ -921,5 +934,37 @@ mod recovery {
         assert_eq!(parsed.source_id, "dev&1");
         assert_eq!(parsed.session_id, "");
         assert_eq!(parsed.v4address, "");
+    }
+
+    #[test]
+    fn version_round_trips_through_shortinfo_and_fullinfo_xml() {
+        let xml = "<?xml version=\"1.0\"?>\n<info>\n\
+            \t<name>Legacy</name>\n\
+            \t<type>EEG</type>\n\
+            \t<channel_count>2</channel_count>\n\
+            \t<channel_format>float32</channel_format>\n\
+            \t<source_id>leg-1</source_id>\n\
+            \t<nominal_srate>100.0000000000000</nominal_srate>\n\
+            \t<version>1.000000000000000</version>\n\
+            \t<created_at>0.000000000000000</created_at>\n\
+            \t<uid>uid-leg-1</uid>\n\
+            \t<session_id>default</session_id>\n\
+            \t<hostname>box</hostname>\n\
+            \t<v4address />\n\
+            \t<v4data_port>16572</v4data_port>\n\
+            \t<v4service_port>16572</v4service_port>\n\
+            \t<v6address />\n\
+            \t<v6data_port>0</v6data_port>\n\
+            \t<v6service_port>0</v6service_port>\n\
+            \t<desc />\n\
+            </info>\n";
+        let short = StreamInfo::from_shortinfo_xml(xml).expect("shortinfo");
+        assert_eq!(short.version, 100);
+        let full = StreamInfo::from_fullinfo_xml(xml).expect("fullinfo");
+        assert_eq!(full.version, 100);
+        let written = full.to_fullinfo_xml();
+        assert!(written.contains("<version>1.000000000000000</version>"));
+        let reparsed = StreamInfo::from_fullinfo_xml(&written).expect("reparse");
+        assert_eq!(reparsed.version, 100);
     }
 }

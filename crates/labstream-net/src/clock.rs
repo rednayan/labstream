@@ -72,6 +72,8 @@ pub struct ClockState {
     drift_fit: Mutex<Option<DriftFit>>,
     /// Remote clock reading (`local_time - offset`) at the kept estimate.
     remote_time_bits: AtomicU64,
+    /// Effective nominal sampling rate, as `f64` bits (`NaN` when unset).
+    srate_bits: AtomicU64,
     /// Set once when a burst first publishes a value.
     have: AtomicBool,
     /// Set when the connection reset. The post-processor clears it.
@@ -107,6 +109,7 @@ impl Default for ClockState {
             drift_model: Mutex::new(DriftModel::new()),
             drift_fit: Mutex::new(None),
             remote_time_bits: AtomicU64::new(NO_VALUE),
+            srate_bits: AtomicU64::new(f64::NAN.to_bits()),
             have: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             user_reset: AtomicBool::new(false),
@@ -128,6 +131,17 @@ impl ClockState {
             NO_VALUE => None,
             b => Some(f64::from_bits(b)),
         }
+    }
+
+    /// Update the effective nominal sampling rate for [`LiveSource::srate`].
+    pub fn set_srate(&self, srate: f64) {
+        self.srate_bits.store(srate.to_bits(), Ordering::Release);
+    }
+
+    /// Return the latest effective nominal sampling rate, if set.
+    pub fn srate(&self) -> Option<f64> {
+        let v = f64::from_bits(self.srate_bits.load(Ordering::Acquire));
+        v.is_finite().then_some(v)
     }
 
     /// The round-trip time of the kept estimate. liblsl calls this the
@@ -401,7 +415,7 @@ pub fn start(target: SocketAddr, state: Arc<ClockState>, rng: Arc<Mutex<u64>>) {
                 *r ^= *r << 13;
                 *r ^= *r >> 7;
                 *r ^= *r << 17;
-                (*r as u32 as i32).abs()
+                nonneg_wave_id(*r)
             };
             let mut burst = Burst::new(wave_id);
             // Without an offset, the burst is a fast one. A reset or a new
@@ -551,7 +565,7 @@ impl OffsetSource for LiveSource {
     }
 
     fn srate(&mut self) -> f64 {
-        self.srate
+        self.state.srate().unwrap_or(self.srate)
     }
 
     fn was_reset(&mut self) -> bool {
@@ -570,6 +584,12 @@ impl OffsetSource for LiveSource {
     fn clock(&mut self) -> f64 {
         crate::clock()
     }
+}
+
+/// Convert random bits into a non-negative 31-bit wave identifier without
+/// overflowing on `i32::MIN`.
+fn nonneg_wave_id(rng: u64) -> i32 {
+    (rng as u32 & 0x7fff_ffff) as i32
 }
 
 #[cfg(test)]
@@ -730,5 +750,18 @@ mod tests {
         // With no running probe thread, correction() returns 0.0 instead of stale 4.25.
         assert_eq!(src.correction(), 0.0);
         assert_eq!(src.smooth_correction(10.0), 0.0);
+    }
+
+    #[test]
+    fn live_source_tracks_updated_srate_and_wave_id_never_overflows() {
+        let s = Arc::new(ClockState::default());
+        let mut src = LiveSource::new(Arc::clone(&s), 100.0);
+        assert_eq!(src.srate(), 100.0);
+        s.set_srate(250.0);
+        assert_eq!(src.srate(), 250.0);
+
+        assert_eq!(nonneg_wave_id(0x8000_0000), 0);
+        assert_eq!(nonneg_wave_id(0xffff_ffff), i32::MAX);
+        assert!(nonneg_wave_id(i32::MIN as u32 as u64) >= 0);
     }
 }

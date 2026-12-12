@@ -725,6 +725,7 @@ impl SampleQueue {
 
     /// Wake every reader and stop the queue.
     pub fn close(&self) {
+        let _q = self.inner.lock().unwrap();
         *self.closed.lock().unwrap() = true;
         self.room.notify_all();
     }
@@ -1934,5 +1935,26 @@ mod tests {
         let (p3, psk3) = q2.pop_with_skip(Duration::ZERO).unwrap();
         assert_eq!(index(&p3), 3);
         assert_eq!(psk3, 0);
+    }
+
+    #[test]
+    fn close_wakes_blocked_pop_promptly() {
+        for _ in 0..8 {
+            let q = Arc::new(SampleQueue::new(4));
+            let q2 = Arc::clone(&q);
+            let h = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let res = q2.pop(Duration::from_secs(5));
+                (res, t0.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            q.close();
+            let (res, elapsed) = h.join().unwrap();
+            assert!(res.is_none());
+            assert!(
+                elapsed < Duration::from_millis(80),
+                "close wakeup stalled for {elapsed:?}"
+            );
+        }
     }
 }

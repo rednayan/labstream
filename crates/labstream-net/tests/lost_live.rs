@@ -53,6 +53,9 @@ fn recover_false_tcp_and_shm_return_lost_on_outlet_drop() {
     assert_eq!(err.kind(), ErrorKind::ConnectionReset);
     assert!(t0.elapsed() < Duration::from_millis(500));
     assert!(sinlet.is_lost());
+    assert!(sinlet.is_finished());
+    assert!(!sinlet.health().connected);
+    assert!(!sinlet.on_udp());
 
     let mut chunk = Vec::new();
     let t1 = Instant::now();

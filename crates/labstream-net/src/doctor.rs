@@ -794,6 +794,7 @@ fn check_peer(peer: &str, query: &str, window: Duration) -> (Check, Vec<(StreamI
             ),
         }
     } else if !tcp.is_empty() {
+        let max_port = report_max_port(cfg.multicast_port, cfg.base_port, cfg.port_range);
         Check {
             name: format!("peer:{peer}"),
             status: Status::Warn,
@@ -802,42 +803,41 @@ fn check_peer(peer: &str, query: &str, window: Duration) -> (Check, Vec<(StreamI
                 tcp.len()
             ),
             cause: Some(format!(
-                "UDP ports {}-{} are blocked to {peer}, while TCP works",
+                "UDP ports {}-{max_port} are blocked to {peer}, while TCP works",
                 cfg.multicast_port,
-                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
-                    .saturating_sub(1)
-                    .min(65_535)
             )),
             fix: Some(format!(
-                "add {peer} to lab.KnownPeers in lsl_api.cfg, or open UDP ports {}-{}",
+                "add {peer} to lab.KnownPeers in lsl_api.cfg, or open UDP ports {}-{max_port}",
                 cfg.multicast_port,
-                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
-                    .saturating_sub(1)
-                    .min(65_535)
             )),
         }
     } else {
+        let max_port = report_max_port(cfg.multicast_port, cfg.base_port, cfg.port_range);
         Check {
             name: format!("peer:{peer}"),
             status: Status::Fail,
             summary: format!("no stream answered on {peer} over UDP or TCP"),
             cause: Some(format!(
-                "{peer} is unreachable, a firewall blocks ports {}-{}, no outlet runs, or SessionID differs",
+                "{peer} is unreachable, a firewall blocks ports {}-{max_port}, no outlet runs, or SessionID differs",
                 cfg.multicast_port,
-                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
-                    .saturating_sub(1)
-                    .min(65_535)
             )),
             fix: Some(format!(
-                "make sure that {peer} answers ping and allows TCP/UDP ports {}-{}",
+                "make sure that {peer} answers ping and allows TCP/UDP ports {}-{max_port}",
                 cfg.multicast_port,
-                (u32::from(cfg.base_port) + u32::from(cfg.port_range))
-                    .saturating_sub(1)
-                    .min(65_535)
             )),
         }
     };
     (check, found)
+}
+
+fn report_max_port(multicast_port: u16, base_port: u16, port_range: u16) -> u16 {
+    if port_range == 0 {
+        multicast_port
+    } else {
+        (u32::from(base_port) + u32::from(port_range) - 1)
+            .min(65_535)
+            .max(u32::from(multicast_port)) as u16
+    }
 }
 
 fn probe_peer_split_udp(
@@ -940,5 +940,27 @@ mod tests {
         assert!(json.contains("\"fallback_discovery\":\"auto\""));
         assert!(json.contains("EEG \\\"1\\\""));
         assert!(!report.has_failures());
+    }
+
+    #[test]
+    fn report_port_range_handles_overflow_and_zero_range() {
+        assert_eq!(report_max_port(16571, 65500, 100), 65535);
+        assert_eq!(report_max_port(16571, 0, 0), 16571);
+        assert_eq!(report_max_port(16571, 16572, 0), 16571);
+
+        let report = Report {
+            config_source: "defaults".to_string(),
+            session_id: "default".to_string(),
+            features: Vec::new(),
+            fallback_discovery: FallbackDiscovery::Off,
+            known_peers: Vec::new(),
+            multicast_port: 16571,
+            base_port: 65500,
+            port_range: 100,
+            interfaces: Vec::new(),
+            streams: Vec::new(),
+            checks: Vec::new(),
+        };
+        assert!(report.format_text().contains("unicast 65500..65536"));
     }
 }

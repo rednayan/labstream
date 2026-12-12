@@ -248,14 +248,14 @@ impl Builder {
     /// Build the description.
     ///
     /// # Errors
-    /// The build fails when the name is empty, when the rate is negative, or when
-    /// a channel count and a channel list disagree.
+    /// The build fails when the name is empty, when the rate is negative or
+    /// non-finite, or when a channel count and a channel list disagree.
     pub fn build(self) -> Result<StreamInfo, Error> {
         if self.name.is_empty() {
             return Err(Error::Invalid("a stream needs a name"));
         }
-        if self.rate < 0.0 {
-            return Err(Error::Invalid("a rate cannot be negative"));
+        if !self.rate.is_finite() || self.rate < 0.0 {
+            return Err(Error::Invalid("a rate must be finite and non-negative"));
         }
         let n = match (self.count, self.channels.len()) {
             (Some(a), 0) => a,

@@ -312,11 +312,22 @@ impl QueryWave {
         window: Duration,
         skip: impl Fn(&str) -> bool,
     ) -> Vec<StreamInfo> {
+        let never = AtomicBool::new(false);
+        self.collect_until(window, skip, &never)
+    }
+
+    /// Collect answers for up to `window`, stopping early when `stop` is set.
+    pub(crate) fn collect_until(
+        &mut self,
+        window: Duration,
+        skip: impl Fn(&str) -> bool,
+        stop: &AtomicBool,
+    ) -> Vec<StreamInfo> {
         let mut out: Vec<StreamInfo> = Vec::new();
         let end = Instant::now() + window;
         // Each socket is read in turn, with a short wait, so one quiet
         // protocol does not hold up the other.
-        while Instant::now() < end {
+        while Instant::now() < end && !stop.load(Ordering::Relaxed) {
             let mut got_any = false;
             for leg in &self.legs {
                 loop {
@@ -916,6 +927,7 @@ impl Inlet {
 
         let mut post = PostProcessor::new();
         post.set_halftime(config::get().smoothing_halftime as f64);
+        clock.set_srate(effective_info.nominal_srate);
 
         Ok(Inlet {
             queue,
@@ -1949,9 +1961,9 @@ fn read_and_recover(
     };
     let mut dg = start_dgram(dgram, &sock, codec, until);
 
-    loop {
+    'session: loop {
         if queue.is_closed() {
-            break;
+            break 'session;
         }
 
         // While `shm/1` is active, samples travel through shared memory and
@@ -2042,10 +2054,7 @@ fn read_and_recover(
                 }
                 // A stream that cannot be decoded is not worth recovering.
                 // The bytes are wrong, not missing.
-                done.store(true, Ordering::SeqCst);
-                clock.stop();
-                queue.close();
-                return;
+                break 'session;
             }
 
             match sock.read(&mut tmp) {
@@ -2053,10 +2062,7 @@ fn read_and_recover(
                 Ok(n) => {
                     if let Some(ref mut er) = enc_reader {
                         if er.decrypt_into(&tmp[..n], &mut carry).is_err() {
-                            done.store(true, Ordering::SeqCst);
-                            clock.stop();
-                            queue.close();
-                            return;
+                            break 'session;
                         }
                     } else {
                         carry.extend_from_slice(&tmp[..n]);
@@ -2143,10 +2149,7 @@ fn read_and_recover(
         // Try until a connection exists again, or the inlet closes.
         loop {
             if queue.is_closed() {
-                conn.connected.store(false, Ordering::SeqCst);
-                done.store(true, Ordering::SeqCst);
-                clock.stop();
-                return;
+                break 'session;
             }
 
             // A closed connection to an outlet that still runs is the usual
@@ -2191,6 +2194,7 @@ fn read_and_recover(
                     let eff_srate = new_sel.as_ref().map_or(known.nominal_srate, |sel| {
                         sel.output_srate(known.nominal_srate)
                     });
+                    clock.set_srate(eff_srate);
                     *conn.selection.lock().unwrap() = new_sel;
                     let answer = features::resume_answer(c.features());
                     // A new epoch is a new run of the outlet with the old
@@ -2287,6 +2291,7 @@ fn read_and_recover(
                             let eff_srate = new_sel.as_ref().map_or(fresh.nominal_srate, |sel| {
                                 sel.output_srate(fresh.nominal_srate)
                             });
+                            clock.set_srate(eff_srate);
                             *conn.selection.lock().unwrap() = new_sel;
                             // The old offset, the old fit, and the timestamp
                             // accumulator all describe a process that has
@@ -2361,7 +2366,11 @@ fn read_and_recover(
     }
 
     conn.connected.store(false, Ordering::SeqCst);
+    conn.on_udp.store(false, Ordering::SeqCst);
     conn.on_shm.store(false, Ordering::SeqCst);
+    if let Some(old_dg) = dg.take() {
+        old_dg.close();
+    }
     if let Some(old_shm) = shm.take() {
         old_shm.close_local();
     }

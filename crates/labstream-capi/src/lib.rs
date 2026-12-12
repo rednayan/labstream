@@ -47,7 +47,6 @@ pub const LSL_IRREGULAR_RATE: f64 = 0.0;
 /// The value that asks the reader to derive a timestamp.
 pub const LSL_DEDUCED_TIMESTAMP: f64 = -1.0;
 
-const LSL_PROTOCOL_VERSION: i32 = 110;
 /// `src/common.h:49`. The value is major times 100 plus minor, so 1.17
 /// reads as 117. It is not the patch level.
 const LSL_LIBRARY_VERSION: i32 = 117;
@@ -82,6 +81,12 @@ struct InfoBox {
     /// No call of the C ABI reaches those fields except by walking up from the
     /// description, and nothing writes through that path.
     doc: Box<XmlNode>,
+    c_name: CString,
+    c_type: CString,
+    c_source_id: CString,
+    c_session_id: CString,
+    c_hostname: CString,
+    c_uid: CString,
 }
 
 /// The fields of `<info>`, in the order that liblsl writes them.
@@ -124,7 +129,22 @@ impl InfoBox {
         node.children.push(XmlNode::from_desc(&info.desc, inside));
         doc.children.push(node);
 
-        let mut b = Box::new(InfoBox { info, doc });
+        let c_name = to_cstring(&info.name);
+        let c_type = to_cstring(&info.stream_type);
+        let c_source_id = to_cstring(&info.source_id);
+        let c_session_id = to_cstring(&info.session_id);
+        let c_hostname = to_cstring(&info.hostname);
+        let c_uid = to_cstring(&info.uid);
+        let mut b = Box::new(InfoBox {
+            info,
+            doc,
+            c_name,
+            c_type,
+            c_source_id,
+            c_session_id,
+            c_hostname,
+            c_uid,
+        });
         b.write_fields();
         Box::into_raw(b)
     }
@@ -145,7 +165,7 @@ impl InfoBox {
         let text = field_text(&self.info);
         let node = self.info_node();
         for (k, v) in text.iter().enumerate() {
-            node.children[k].children[0].value = v.clone();
+            node.children[k].children[0].set_value(v.clone());
         }
     }
 
@@ -167,7 +187,7 @@ fn field_text(info: &StreamInfo) -> Vec<String> {
         labstream_net::info::format_name(info.format).to_string(),
         info.source_id.clone(),
         labstream_net::info::show_point_16(info.nominal_srate),
-        "1.100000000000000".to_string(),
+        labstream_net::info::show_point_16(info.version as f64 / 100.0),
         labstream_net::info::show_point_16(info.created_at),
         info.uid.clone(),
         info.session_id.clone(),
@@ -191,7 +211,9 @@ fn field_text(info: &StreamInfo) -> Vec<String> {
 struct XmlNode {
     kind: desc::Kind,
     name: String,
+    name_c: CString,
     value: String,
+    value_c: CString,
     attrs: Vec<(String, String)>,
     /// True for the node that holds the whole document. liblsl reports that
     /// node as text, because its type is not an element
@@ -211,7 +233,9 @@ impl XmlNode {
         Box::new(XmlNode {
             kind,
             name: name.to_string(),
+            name_c: to_cstring(name),
             value: value.to_string(),
+            value_c: to_cstring(value),
             attrs: Vec::new(),
             document: false,
             children: Vec::new(),
@@ -219,12 +243,24 @@ impl XmlNode {
         })
     }
 
+    fn set_name(&mut self, name: String) {
+        self.name_c = to_cstring(&name);
+        self.name = name;
+    }
+
+    fn set_value(&mut self, value: String) {
+        self.value_c = to_cstring(&value);
+        self.value = value;
+    }
+
     /// Copy a safe tree in, and link every node to its parent.
     fn from_desc(src: &desc::Node, parent: *mut XmlNode) -> Box<XmlNode> {
         let mut me = Box::new(XmlNode {
             kind: src.kind,
             name: src.name.clone(),
+            name_c: to_cstring(&src.name),
             value: src.value.clone(),
+            value_c: to_cstring(&src.value),
             attrs: src.attrs.clone(),
             document: false,
             children: Vec::new(),
@@ -436,28 +472,21 @@ fn out_string(s: &str) -> *mut c_char {
     out_bytes(s.as_bytes())
 }
 
-/// A string that the caller must not free.
-///
-/// liblsl returns a pointer into its own storage for these. Each one here
-/// leaks a small allocation once per distinct value, which keeps the pointer
-/// valid for the life of the process.
-fn static_string(s: &str) -> *const c_char {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache.lock().unwrap();
-    if let Some(p) = map.get(s) {
-        return *p as *const c_char;
-    }
-    let c = match CString::new(s) {
-        Ok(c) => c,
-        Err(_) => return std::ptr::null(),
-    };
-    let p = c.into_raw();
-    map.insert(s.to_string(), p as usize);
-    p as *const c_char
+/// Empty zero-terminated C string for null or empty getters.
+const EMPTY_CSTR: *const c_char = b"\0".as_ptr() as *const c_char;
+
+/// Build information returned by [`lsl_library_info`].
+const LIB_INFO_CSTR: *const c_char = concat!(
+    "labstream ",
+    env!("CARGO_PKG_VERSION"),
+    " (protocol 1.10)\0"
+)
+.as_ptr() as *const c_char;
+
+/// Convert a Rust string into an owned `CString`, truncating at any interior
+/// zero byte.
+fn to_cstring(s: &str) -> CString {
+    CString::new(s.split('\0').next().unwrap_or("")).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +496,7 @@ fn static_string(s: &str) -> *const c_char {
 /// The protocol version that this build speaks.
 #[no_mangle]
 pub extern "C" fn lsl_protocol_version() -> i32 {
-    LSL_PROTOCOL_VERSION
+    labstream_net::config::get().use_protocol_version
 }
 
 /// The library version.
@@ -479,11 +508,7 @@ pub extern "C" fn lsl_library_version() -> i32 {
 /// A line of text describing this build.
 #[no_mangle]
 pub extern "C" fn lsl_library_info() -> *const c_char {
-    static_string(concat!(
-        "labstream ",
-        env!("CARGO_PKG_VERSION"),
-        " (protocol 1.10)"
-    ))
+    LIB_INFO_CSTR
 }
 
 /// The clock that timestamps use. SPEC.md 3.0.
@@ -520,10 +545,22 @@ pub unsafe extern "C" fn lsl_create_streaminfo(
     channel_format: c_int,
     source_id: *const c_char,
 ) -> lsl_streaminfo {
+    if name.is_null()
+        || channel_count < 0
+        || !nominal_srate.is_finite()
+        || nominal_srate < 0.0
+        || !(0..=7).contains(&channel_format)
+    {
+        return std::ptr::null_mut();
+    }
+    let name_str = cstr(name);
+    if name_str.is_empty() {
+        return std::ptr::null_mut();
+    }
     let mut info = StreamInfo::new(
-        &cstr(name),
+        &name_str,
         &cstr(stype),
-        channel_count.max(0) as u32,
+        channel_count as u32,
         format_from_c(channel_format),
         nominal_srate,
     );
@@ -558,7 +595,7 @@ pub unsafe extern "C" fn lsl_copy_streaminfo(info: lsl_streaminfo) -> lsl_stream
 }
 
 macro_rules! info_getter_str {
-    ($name:ident, $field:ident) => {
+    ($name:ident, $cfield:ident) => {
         /// Read a field of the description.
         ///
         /// # Safety
@@ -566,18 +603,18 @@ macro_rules! info_getter_str {
         #[no_mangle]
         pub unsafe extern "C" fn $name(info: lsl_streaminfo) -> *const c_char {
             match (info as *mut InfoBox).as_ref() {
-                Some(b) => static_string(&b.info.$field),
-                None => static_string(""),
+                Some(b) => b.$cfield.as_ptr(),
+                None => EMPTY_CSTR,
             }
         }
     };
 }
 
-info_getter_str!(lsl_get_name, name);
-info_getter_str!(lsl_get_source_id, source_id);
-info_getter_str!(lsl_get_session_id, session_id);
-info_getter_str!(lsl_get_hostname, hostname);
-info_getter_str!(lsl_get_uid, uid);
+info_getter_str!(lsl_get_name, c_name);
+info_getter_str!(lsl_get_source_id, c_source_id);
+info_getter_str!(lsl_get_session_id, c_session_id);
+info_getter_str!(lsl_get_hostname, c_hostname);
+info_getter_str!(lsl_get_uid, c_uid);
 
 /// The content type of the stream.
 ///
@@ -586,8 +623,8 @@ info_getter_str!(lsl_get_uid, uid);
 #[no_mangle]
 pub unsafe extern "C" fn lsl_get_type(info: lsl_streaminfo) -> *const c_char {
     match (info as *mut InfoBox).as_ref() {
-        Some(b) => static_string(&b.info.stream_type),
-        None => static_string(""),
+        Some(b) => b.c_type.as_ptr(),
+        None => EMPTY_CSTR,
     }
 }
 
@@ -644,8 +681,11 @@ pub unsafe extern "C" fn lsl_get_created_at(info: lsl_streaminfo) -> c_double {
 /// # Safety
 /// The handle must have come from this library.
 #[no_mangle]
-pub unsafe extern "C" fn lsl_get_version(_info: lsl_streaminfo) -> i32 {
-    LSL_PROTOCOL_VERSION
+pub unsafe extern "C" fn lsl_get_version(info: lsl_streaminfo) -> i32 {
+    match (info as *mut InfoBox).as_ref() {
+        Some(b) => b.info.version,
+        None => 0,
+    }
 }
 
 /// The whole description as XML. The caller frees the result.
@@ -735,11 +775,11 @@ fn as_ptr(n: &mut XmlNode) -> lsl_xml_ptr {
 /// The pointer must be null or name a node of a live description.
 #[no_mangle]
 pub unsafe extern "C" fn lsl_name(e: lsl_xml_ptr) -> *const c_char {
-    let n = node!(e, static_string(""));
-    if n.kind == desc::Kind::Element {
-        static_string(&n.name)
+    let n = node!(e, EMPTY_CSTR);
+    if !n.document && n.kind == desc::Kind::Element {
+        n.name_c.as_ptr()
     } else {
-        static_string("")
+        EMPTY_CSTR
     }
 }
 
@@ -752,11 +792,11 @@ pub unsafe extern "C" fn lsl_name(e: lsl_xml_ptr) -> *const c_char {
 /// The pointer must be null or name a node of a live description.
 #[no_mangle]
 pub unsafe extern "C" fn lsl_value(e: lsl_xml_ptr) -> *const c_char {
-    let n = node!(e, static_string(""));
+    let n = node!(e, EMPTY_CSTR);
     if n.kind == desc::Kind::Element {
-        static_string("")
+        EMPTY_CSTR
     } else {
-        static_string(&n.value)
+        n.value_c.as_ptr()
     }
 }
 
@@ -766,10 +806,10 @@ pub unsafe extern "C" fn lsl_value(e: lsl_xml_ptr) -> *const c_char {
 /// The pointer must be null or name a node of a live description.
 #[no_mangle]
 pub unsafe extern "C" fn lsl_child_value(e: lsl_xml_ptr) -> *const c_char {
-    let n = node!(e, static_string(""));
+    let n = node!(e, EMPTY_CSTR);
     match n.children.iter().find(|c| c.kind != desc::Kind::Element) {
-        Some(c) => static_string(&c.value),
-        None => static_string(""),
+        Some(c) => c.value_c.as_ptr(),
+        None => EMPTY_CSTR,
     }
 }
 
@@ -782,7 +822,7 @@ pub unsafe extern "C" fn lsl_child_value(e: lsl_xml_ptr) -> *const c_char {
 pub unsafe extern "C" fn lsl_child_value_n(e: lsl_xml_ptr, name: *const c_char) -> *const c_char {
     let child = lsl_child(e, name);
     if child.is_null() {
-        return static_string("");
+        return EMPTY_CSTR;
     }
     lsl_child_value(child)
 }
@@ -802,7 +842,7 @@ pub unsafe extern "C" fn lsl_empty(e: lsl_xml_ptr) -> i32 {
 /// The pointer must be null or name a node of a live description.
 #[no_mangle]
 pub unsafe extern "C" fn lsl_is_text(e: lsl_xml_ptr) -> i32 {
-    let n = node!(e, 0);
+    let n = node!(e, 1);
     (n.document || n.kind != desc::Kind::Element) as i32
 }
 
@@ -1026,10 +1066,10 @@ pub unsafe extern "C" fn lsl_prepend_child_value(
 #[no_mangle]
 pub unsafe extern "C" fn lsl_set_name(e: lsl_xml_ptr, name: *const c_char) -> i32 {
     let n = node!(e, 0);
-    if n.kind != desc::Kind::Element {
+    if n.document || n.kind != desc::Kind::Element {
         return 0;
     }
-    n.name = cstr(name);
+    n.set_name(cstr(name));
     1
 }
 
@@ -1047,7 +1087,7 @@ pub unsafe extern "C" fn lsl_set_value(e: lsl_xml_ptr, value: *const c_char) -> 
     if n.kind == desc::Kind::Element {
         return 0;
     }
-    n.value = cstr(value);
+    n.set_value(cstr(value));
     1
 }
 
@@ -1398,9 +1438,6 @@ unsafe fn push_chunk_packed_numeric<T>(
     timestamp: c_double,
     _pushthrough: c_int,
 ) -> i32 {
-    if data.is_null() {
-        return LSL_ARGUMENT_ERROR;
-    }
     let b = match (out as *mut OutletBox).as_ref() {
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
@@ -1419,6 +1456,9 @@ unsafe fn push_chunk_packed_numeric<T>(
     let samples = total / chans;
     if samples == 0 {
         return LSL_NO_ERROR;
+    }
+    if data.is_null() {
+        return LSL_ARGUMENT_ERROR;
     }
     let row_bytes = chans * std::mem::size_of::<T>();
     let raw = std::slice::from_raw_parts(data as *const u8, samples * row_bytes);
@@ -1459,9 +1499,6 @@ unsafe fn push_chunk_stamped_packed_numeric<T>(
     stamps: *const c_double,
     _pushthrough: c_int,
 ) -> i32 {
-    if data.is_null() || stamps.is_null() {
-        return LSL_ARGUMENT_ERROR;
-    }
     let b = match (out as *mut OutletBox).as_ref() {
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
@@ -1476,6 +1513,9 @@ unsafe fn push_chunk_stamped_packed_numeric<T>(
     let samples = count_values as usize / chans;
     if samples == 0 {
         return LSL_NO_ERROR;
+    }
+    if data.is_null() || stamps.is_null() {
+        return LSL_ARGUMENT_ERROR;
     }
     let row_bytes = chans * std::mem::size_of::<T>();
     let raw = std::slice::from_raw_parts(data as *const u8, samples * row_bytes);
@@ -1572,14 +1612,17 @@ unsafe fn push_chunk_stamped(
     if b.info.format == Format::Undefined {
         return LSL_ARGUMENT_ERROR;
     }
-    if stamps.is_null() {
-        return LSL_ARGUMENT_ERROR;
-    }
     let chans = b.info.channel_count as usize;
     if chans == 0 || count_values as usize % chans != 0 {
         return LSL_ARGUMENT_ERROR;
     }
     let samples = count_values as usize / chans;
+    if samples == 0 {
+        return LSL_NO_ERROR;
+    }
+    if stamps.is_null() {
+        return LSL_ARGUMENT_ERROR;
+    }
     // One call for the whole chunk, so a consumer gets it with one write.
     // `push_samples` replaces a timestamp of zero with the current clock.
     let block: Vec<Sample> = (0..samples)
@@ -1655,7 +1698,7 @@ macro_rules! push_chunk {
             timestamp: c_double,
             pushthrough: c_int,
         ) -> i32 {
-            if data.is_null() {
+            if data_elements > 0 && data.is_null() {
                 return LSL_ARGUMENT_ERROR;
             }
             let f = $make;
@@ -1676,7 +1719,7 @@ macro_rules! push_chunk {
             stamps: *const c_double,
             pushthrough: c_int,
         ) -> i32 {
-            if data.is_null() {
+            if data_elements > 0 && data.is_null() {
                 return LSL_ARGUMENT_ERROR;
             }
             let f = $make;
@@ -3297,7 +3340,7 @@ pub unsafe extern "C" fn lsl_push_chunk_buftp(
     timestamp: c_double,
     pushthrough: c_int,
 ) -> i32 {
-    if data.is_null() || lengths.is_null() {
+    if data_elements > 0 && (data.is_null() || lengths.is_null()) {
         return LSL_ARGUMENT_ERROR;
     }
     push_chunk_typed(
@@ -3324,7 +3367,7 @@ pub unsafe extern "C" fn lsl_push_chunk_buftnp(
     timestamps: *const c_double,
     pushthrough: c_int,
 ) -> i32 {
-    if data.is_null() || lengths.is_null() {
+    if data_elements > 0 && (data.is_null() || lengths.is_null()) {
         return LSL_ARGUMENT_ERROR;
     }
     push_chunk_stamped(
@@ -3442,7 +3485,7 @@ pub unsafe extern "C" fn lsl_pull_sample_buf(
 /// message would not match.
 #[no_mangle]
 pub extern "C" fn lsl_last_error() -> *const c_char {
-    static_string("")
+    EMPTY_CSTR
 }
 
 /// Build a description from a document.
@@ -3459,6 +3502,7 @@ pub unsafe extern "C" fn lsl_streaminfo_from_xml(xml: *const c_char) -> lsl_stre
         Ok(info) => InfoBox::new(info) as lsl_streaminfo,
         Err(reason) => {
             let mut blank = StreamInfo::new("", "", 0, Format::Undefined, 0.0);
+            blank.version = 0;
             blank.hostname = String::new();
             blank.name = format!("(invalid: {reason})");
             InfoBox::new(blank) as lsl_streaminfo
@@ -3497,10 +3541,11 @@ pub unsafe extern "C" fn lsl_reset_uid(info: lsl_streaminfo) -> *const c_char {
     match (info as *mut InfoBox).as_mut() {
         Some(b) => {
             b.info.uid = labstream_net::make_uid();
+            b.c_uid = to_cstring(&b.info.uid);
             b.sync();
-            static_string(&b.info.uid)
+            b.c_uid.as_ptr()
         }
-        None => static_string(""),
+        None => EMPTY_CSTR,
     }
 }
 
@@ -5789,8 +5834,8 @@ mod tests {
             let out1 = lsl_create_outlet(info1, 0, 360);
             let out2 = lsl_create_outlet(info2, 0, 360);
 
-            let mut results = [std::ptr::null_mut::<c_void>(); 16];
-            let n = lsl_resolve_all(results.as_mut_ptr(), 16, 0.4);
+            let mut results = [std::ptr::null_mut::<c_void>(); 64];
+            let n = lsl_resolve_all(results.as_mut_ptr(), 64, 0.4);
             let mut names = Vec::new();
             for &h in results.iter().take(n.max(0) as usize) {
                 names.push(cstr(lsl_get_name(h)));
@@ -6198,6 +6243,204 @@ mod tests {
             lsl_destroy_streaminfo(full);
             lsl_destroy_outlet(outlet);
             lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_empty_chunk_pushes_accept_null_pointers() {
+        unsafe {
+            let info_f = lsl_create_streaminfo(
+                b"CapiEmptyF\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                2,
+                100.0,
+                Format::Float32 as c_int,
+                b"capiemptyf\0".as_ptr() as *const c_char,
+            );
+            let out_f = lsl_create_outlet(info_f, 0, 10);
+            assert_eq!(lsl_push_chunk_f(out_f, std::ptr::null(), 0), LSL_NO_ERROR);
+            assert_eq!(
+                lsl_push_chunk_ftn(out_f, std::ptr::null(), 0, std::ptr::null()),
+                LSL_NO_ERROR
+            );
+            assert_eq!(
+                lsl_push_chunk_f(out_f, std::ptr::null(), 2),
+                LSL_ARGUMENT_ERROR
+            );
+            assert_eq!(
+                lsl_push_chunk_f(std::ptr::null_mut(), std::ptr::null(), 0),
+                LSL_ARGUMENT_ERROR
+            );
+            lsl_destroy_outlet(out_f);
+            lsl_destroy_streaminfo(info_f);
+
+            let info_s = lsl_create_streaminfo(
+                b"CapiEmptyS\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capiemptys\0".as_ptr() as *const c_char,
+            );
+            let out_s = lsl_create_outlet(info_s, 0, 10);
+            assert_eq!(lsl_push_chunk_str(out_s, std::ptr::null(), 0), LSL_NO_ERROR);
+            assert_eq!(
+                lsl_push_chunk_strtn(out_s, std::ptr::null(), 0, std::ptr::null()),
+                LSL_NO_ERROR
+            );
+            assert_eq!(
+                lsl_push_chunk_buf(out_s, std::ptr::null(), std::ptr::null(), 0),
+                LSL_NO_ERROR
+            );
+            assert_eq!(
+                lsl_push_chunk_buftn(
+                    out_s,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                ),
+                LSL_NO_ERROR
+            );
+            assert_eq!(
+                lsl_push_chunk_str(out_s, std::ptr::null(), 1),
+                LSL_ARGUMENT_ERROR
+            );
+            assert_eq!(
+                lsl_push_chunk_buf(out_s, std::ptr::null(), std::ptr::null(), 1),
+                LSL_ARGUMENT_ERROR
+            );
+            lsl_destroy_outlet(out_s);
+            lsl_destroy_streaminfo(info_s);
+        }
+    }
+
+    #[test]
+    fn capi_create_streaminfo_validates_args_and_tracks_version_and_xml_rules() {
+        unsafe {
+            // Invalid arguments return NULL.
+            assert!(lsl_create_streaminfo(
+                std::ptr::null(),
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                std::ptr::null(),
+            )
+            .is_null());
+            assert!(lsl_create_streaminfo(
+                b"\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                std::ptr::null(),
+            )
+            .is_null());
+            assert!(lsl_create_streaminfo(
+                b"BadCh\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                -1,
+                100.0,
+                Format::Float32 as c_int,
+                std::ptr::null(),
+            )
+            .is_null());
+            for bad_rate in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(lsl_create_streaminfo(
+                    b"BadRate\0".as_ptr() as *const c_char,
+                    b"EEG\0".as_ptr() as *const c_char,
+                    1,
+                    bad_rate,
+                    Format::Float32 as c_int,
+                    std::ptr::null(),
+                )
+                .is_null());
+            }
+            for bad_fmt in [-1, 8, 99] {
+                assert!(lsl_create_streaminfo(
+                    b"BadFmt\0".as_ptr() as *const c_char,
+                    b"EEG\0".as_ptr() as *const c_char,
+                    1,
+                    100.0,
+                    bad_fmt,
+                    std::ptr::null(),
+                )
+                .is_null());
+            }
+
+            // Boundary valid arguments succeed.
+            let ok0 = lsl_create_streaminfo(
+                b"OkZero\0".as_ptr() as *const c_char,
+                std::ptr::null(),
+                0,
+                0.0,
+                0,
+                std::ptr::null(),
+            );
+            assert!(!ok0.is_null());
+            assert_eq!(lsl_get_version(ok0), 110);
+            assert_eq!(cstr(lsl_get_name(ok0)), "OkZero");
+            let uid1 = cstr(lsl_reset_uid(ok0));
+            assert!(!uid1.is_empty());
+            assert_eq!(cstr(lsl_get_uid(ok0)), uid1);
+
+            // XML rules: lsl_is_text(NULL) == 1, lsl_set_name on document root fails.
+            assert_eq!(lsl_is_text(std::ptr::null_mut()), 1);
+            let desc = lsl_get_desc(ok0);
+            let info_node = lsl_parent(desc);
+            let doc_root = lsl_parent(info_node);
+            assert_eq!(
+                lsl_set_name(doc_root, b"bad\0".as_ptr() as *const c_char),
+                0
+            );
+            assert_eq!(cstr(lsl_name(doc_root)), "");
+
+            // Owned XmlNode CStrings reflect mutations cleanly.
+            let child = lsl_append_child(desc, b"k\0".as_ptr() as *const c_char);
+            assert_eq!(cstr(lsl_name(child)), "k");
+            assert_eq!(lsl_set_name(child, b"k2\0".as_ptr() as *const c_char), 1);
+            assert_eq!(cstr(lsl_name(child)), "k2");
+            lsl_append_child_value(
+                desc,
+                b"note\0".as_ptr() as *const c_char,
+                b"v1\0".as_ptr() as *const c_char,
+            );
+            assert_eq!(
+                cstr(lsl_child_value_n(desc, b"note\0".as_ptr() as *const c_char)),
+                "v1"
+            );
+            assert_eq!(
+                lsl_set_child_value(
+                    desc,
+                    b"note\0".as_ptr() as *const c_char,
+                    b"v2\0".as_ptr() as *const c_char,
+                ),
+                1
+            );
+            assert_eq!(
+                cstr(lsl_child_value_n(desc, b"note\0".as_ptr() as *const c_char)),
+                "v2"
+            );
+            lsl_destroy_streaminfo(ok0);
+
+            // lsl_get_version returns parsed XML version and 0 for NULL / invalid XML.
+            assert_eq!(lsl_get_version(std::ptr::null_mut()), 0);
+            let xml_v100 = b"<?xml version=\"1.0\"?><info><name>V100</name><type>EEG</type>\
+                <channel_count>1</channel_count><channel_format>float32</channel_format>\
+                <source_id>v100</source_id><nominal_srate>100</nominal_srate>\
+                <version>1.000000000000000</version><created_at>0</created_at>\
+                <uid>uid-v100</uid><session_id>default</session_id><hostname>h</hostname>\
+                <v4address></v4address><v4data_port>0</v4data_port><v4service_port>0</v4service_port>\
+                <v6address></v6address><v6data_port>0</v6data_port><v6service_port>0</v6service_port>\
+                <desc /></info>\0";
+            let from_xml = lsl_streaminfo_from_xml(xml_v100.as_ptr() as *const c_char);
+            assert_eq!(lsl_get_version(from_xml), 100);
+            lsl_destroy_streaminfo(from_xml);
+
+            let bad_xml = lsl_streaminfo_from_xml(b"not xml\0".as_ptr() as *const c_char);
+            assert_eq!(lsl_get_version(bad_xml), 0);
+            lsl_destroy_streaminfo(bad_xml);
         }
     }
 }
