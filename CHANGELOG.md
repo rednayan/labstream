@@ -5,6 +5,73 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-12
+
+This patch release fixes `LSL_LOST_ERROR` reporting when `recover=False` outlets
+disconnect. It also fixes all 47 findings from a repository-wide conformance,
+safety, and protocol audit.
+
+### Fixed
+
+- `labstream-capi`: return `LSL_LOST_ERROR` promptly on disconnect when
+  `recover=0` or `source_id` is empty. Drain buffered samples before reporting
+  lost, and keep quiet non-recovering streams alive past
+  `WatchdogTimeThreshold`.
+- `labstream-capi`: use `c_ulong` on all `lsl_push_chunk_*` and
+  `lsl_pull_chunk_*` symbols for Windows LLP64 and 32-bit ABI compatibility.
+  Convert or reject mismatched formats on push and pull, keep raw non-UTF-8
+  bytes in string pushes, allow `NULL` timestamp buffers on chunk pulls, and
+  accept empty chunks with `NULL` pointers.
+- `labstream-capi`: support `lsl_time_correction` before open and after close,
+  return `NULL` with error codes from `lsl_get_fullinfo` on failure, and clamp
+  `NaN`, infinite, or huge timeouts so `Duration::from_secs_f64` never panics.
+  Enforce `session_id` filtering in `lsl_resolve_bypred` and full timeout waits
+  in `lsl_resolve_all`.
+- `labstream-capi`: honor `lsl_create_outlet_ex` buffer caps, persist pre-open
+  `device_delay`, paginate `labstream_inlet_take_gaps` without losing overflow
+  gaps, respect selected channel counts, clear `lsl_was_clock_reset` on read,
+  wire `lsl_smoothing_halftime`, and sync `<desc>` before
+  `lsl_stream_info_matches_query`.
+- `labstream-capi`: validate `lsl_pull_sample_*` buffer sizes and
+  `lsl_create_streaminfo` arguments, track protocol version in
+  `lsl_get_version`, match `lsl_is_text(NULL)` and document-root `lsl_set_name`
+  rules, and remove the process-lifetime `static_string` cache leak.
+- `labstream-wire`, `labstream-proto`, `labstream-time`: fix big-endian host
+  byte-order inversion, keep `-0.0` sign bits and roll back state on corrupt
+  `comp/1` payloads, parse signed scientific-notation exponents, unescape XML
+  entities and self-closing tags in `ShortInfo`, reject non-finite
+  `LSL:timedata` replies, and keep windowed-sinc interpolation from bleeding
+  across explicit or implicit gaps.
+- `labstream-net`: wrap blocking (`sync_mode`) outlets in `EncWriter` when
+  `enc/1` is negotiated, keep chunk timestamps under `ForceDefaultTimestamps`,
+  add `SO_REUSEPORT` on BSD and macOS plus `IPV6_V6ONLY`, `AllowRandomPorts`,
+  and safe port-range handling, and fix batch-overflow skip placement and
+  `SampleQueue::close` wakeups.
+- `labstream-net`: keep SHM sequence tracking across reconnects and lap counts,
+  prevent clock sync TOCTOU races and `i32::MIN` wave ID overflow, update
+  `LiveSource::srate` across recovery, align explicit gap timestamps with
+  `DRIFT` and `DEVICE_DELAY`, expand XPath matching, and reject mismatched XML
+  closing tags.
+- `labstream-net`: bound `LSL:shortinfo` reads, detect closed idle TCP
+  consumers, shut down blocking outlets on drop, fix WebSocket partial-read
+  framing and UTF-8/UTF-16 JSON decoding, clean up `read_and_recover` flags on
+  all exits, prune obsolete `DgramIn` resend requests, match
+  `ContinuousResolver` 1.0 s wave period and join its worker thread on drop,
+  clean up dead streams in `StreamRelay`, validate `calibrate_streams` bounds
+  and disconnects, and guard `doctor` port-range reporting.
+- `labstream`, `labstream-wasm`, `labstream-cli`: fetch full `<desc>` metadata
+  in `Inlet::Builder::open` and expose `Inlet::full_info`, reject non-finite
+  rates in `StreamInfo::builder`, export string payload buffer accessors from
+  `labstream-wasm`, bound XDF allocations and CLI durations, clean up dead
+  streams in `labstream top`, and reset replayed `session_id` and `hostname` in
+  `labstream play`.
+
+### Added
+
+- `labstream-net`, `labstream-capi`, and `conformance/oracle/pylsl_check.py`:
+  add `lost_live.rs`, C-ABI and `pylsl` `lost_on_disconnect` checks, and unit
+  and integration regression tests across all workspace crates.
+
 ## [0.2.5] - 2026-12-11
 
 This patch release fixes a double free crash in `pylsl` on repeated `cf_string`
@@ -598,7 +665,8 @@ Layer.
 - Protocol 1.00. That version carries every sample in a Boost archive. An
   inlet that asks for 1.00 gets a refusal, not a wrong read.
 
-[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/rednayan/labstream/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/rednayan/labstream/releases/tag/v0.2.6
 [0.2.5]: https://github.com/rednayan/labstream/releases/tag/v0.2.5
 [0.2.4]: https://github.com/rednayan/labstream/releases/tag/v0.2.4
 [0.2.3]: https://github.com/rednayan/labstream/releases/tag/v0.2.3
