@@ -43,7 +43,7 @@ pub use config::Config;
 pub use desc::Node;
 pub use health::{ConsumerHealth, Gap, GapKind, InletHealth, OutletHealth};
 pub use info::StreamInfo;
-pub use inlet::{build_property_query, read_fullinfo, resolve, Inlet};
+pub use inlet::{build_property_query, measure_time_correction, read_fullinfo, resolve, Inlet};
 pub use labstream_proto::features::SelectParam;
 pub use labstream_proto::meta::MetadataUpdate;
 pub use outlet::Outlet;

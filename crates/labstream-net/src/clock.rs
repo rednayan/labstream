@@ -70,6 +70,8 @@ pub struct ClockState {
     /// Cached latest [`DriftFit`] published alongside the raw burst offset so
     /// hot-path smooth lookups never contend with the probe thread.
     drift_fit: Mutex<Option<DriftFit>>,
+    /// Remote clock reading (`local_time - offset`) at the kept estimate.
+    remote_time_bits: AtomicU64,
     /// Set once when a burst first publishes a value.
     have: AtomicBool,
     /// Set when the connection reset. The post-processor clears it.
@@ -99,6 +101,7 @@ impl Default for ClockState {
             uncertainty_bits: AtomicU64::new(NO_VALUE),
             drift_model: Mutex::new(DriftModel::new()),
             drift_fit: Mutex::new(None),
+            remote_time_bits: AtomicU64::new(NO_VALUE),
             have: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -127,6 +130,17 @@ impl ClockState {
             NO_VALUE => None,
             b => Some(f64::from_bits(b)),
         }
+    }
+
+    /// Return `(offset, remote_time, uncertainty)` for the latest measurement.
+    pub fn measurement(&self) -> Option<(f64, f64, f64)> {
+        let offset = self.offset()?;
+        let remote = match self.remote_time_bits.load(Ordering::SeqCst) {
+            NO_VALUE => crate::clock() - offset,
+            b => f64::from_bits(b),
+        };
+        let unc = self.uncertainty().unwrap_or(0.0);
+        Some((offset, remote, unc))
     }
 
     /// How many bursts have published a value.
@@ -204,6 +218,7 @@ impl ClockState {
         }
         self.offset_bits.store(NO_VALUE, Ordering::SeqCst);
         self.uncertainty_bits.store(NO_VALUE, Ordering::SeqCst);
+        self.remote_time_bits.store(NO_VALUE, Ordering::SeqCst);
         self.drift_model.lock().unwrap().reset();
         *self.drift_fit.lock().unwrap() = None;
     }
@@ -240,6 +255,8 @@ impl ClockState {
             .unwrap()
             .update(local_time, offset, uncertainty);
         *self.drift_fit.lock().unwrap() = Some(fit);
+        self.remote_time_bits
+            .store((local_time - offset).to_bits(), Ordering::SeqCst);
         self.offset_bits.store(offset.to_bits(), Ordering::SeqCst);
         self.uncertainty_bits
             .store(uncertainty.to_bits(), Ordering::SeqCst);

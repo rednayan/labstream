@@ -265,6 +265,37 @@ struct OutletBox {
     info: StreamInfo,
 }
 
+/// Cap C timeouts at ten years so `Duration::from_secs_f64` never panics on
+/// `LSL_FOREVER`, `INFINITY`, `NaN`, or negative values.
+const MAX_TIMEOUT_SECS: f64 = 315_360_000.0;
+
+fn safe_timeout(seconds: c_double) -> Duration {
+    if !seconds.is_finite() {
+        return if seconds.is_sign_positive() && !seconds.is_nan() {
+            Duration::from_secs_f64(MAX_TIMEOUT_SECS)
+        } else {
+            Duration::ZERO
+        };
+    }
+    if seconds <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64(seconds.min(MAX_TIMEOUT_SECS))
+    }
+}
+
+fn is_connection_lost_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
 struct InletBox {
     inlet: Option<Inlet>,
     info: StreamInfo,
@@ -272,6 +303,7 @@ struct InletBox {
     recover: bool,
     selection: Option<labstream_net::SelectParam>,
     postproc: u32,
+    device_delay: Option<f64>,
     /// The half-time of the smoothing filter, in seconds.
     /// `src/api_config.cpp` names 90 as the default.
     halftime: f32,
@@ -285,11 +317,23 @@ impl InletBox {
     /// liblsl starts the reader on the first pull, so `lsl_open_stream` is not
     /// required (`src/data_receiver.cpp:88`). An application that pulls
     /// straight after it creates the inlet must get samples, not an error.
-    fn ensure_open(&mut self, timeout: f64) -> bool {
-        if self.inlet.is_some() {
-            return true;
+    fn ensure_open(&mut self, timeout: c_double, for_pull: bool) -> Result<(), i32> {
+        if let Some(i) = self.inlet.as_ref() {
+            return if !for_pull && i.is_lost() {
+                Err(LSL_LOST_ERROR)
+            } else {
+                Ok(())
+            };
         }
-        let t = Duration::from_secs_f64(if timeout <= 0.0 { 32.0 } else { timeout });
+        let requested = safe_timeout(timeout);
+        if !for_pull && requested.is_zero() {
+            return Err(LSL_TIMEOUT_ERROR);
+        }
+        let t = if for_pull && requested.is_zero() {
+            Duration::from_millis(50)
+        } else {
+            requested
+        };
         let opened = if let Some(sel) = &self.selection {
             Inlet::open_selected(
                 &self.info,
@@ -308,10 +352,21 @@ impl InletBox {
                 if self.postproc != 0 {
                     i.set_postprocessing(self.postproc);
                 }
+                if let Some(delay) = self.device_delay {
+                    i.set_device_delay(delay);
+                }
                 self.inlet = Some(i);
-                true
+                Ok(())
             }
-            Err(_) => false,
+            Err(e) => {
+                if is_connection_lost_err(&e) && (!self.recover || !self.info.is_recoverable()) {
+                    Err(LSL_LOST_ERROR)
+                } else if for_pull {
+                    Err(LSL_NO_ERROR)
+                } else {
+                    Err(LSL_TIMEOUT_ERROR)
+                }
+            }
         }
     }
 }
@@ -329,6 +384,18 @@ unsafe fn cstr(p: *const c_char) -> String {
         String::new()
     } else {
         CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+/// Read raw bytes from a C string, treating a null pointer as empty.
+///
+/// # Safety
+/// The pointer must be null or a valid zero-terminated string.
+unsafe fn cstr_bytes(p: *const c_char) -> Vec<u8> {
+    if p.is_null() {
+        Vec::new()
+    } else {
+        CStr::from_ptr(p).to_bytes().to_vec()
     }
 }
 
@@ -1164,10 +1231,7 @@ pub unsafe extern "C" fn lsl_have_consumers(out: lsl_outlet) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn lsl_wait_for_consumers(out: lsl_outlet, timeout: c_double) -> i32 {
     match (out as *mut OutletBox).as_ref() {
-        Some(b) => {
-            b.outlet
-                .wait_for_consumers(Duration::from_secs_f64(timeout.max(0.0))) as i32
-        }
+        Some(b) => b.outlet.wait_for_consumers(safe_timeout(timeout)) as i32,
         None => 0,
     }
 }
@@ -1303,7 +1367,7 @@ pub unsafe extern "C" fn lsl_push_sample_strtp(
     }
     push_typed(
         out,
-        |i| Value::Str(cstr(*data.add(i)).into_bytes()),
+        |i| Value::Str(cstr_bytes(*data.add(i))),
         timestamp,
         pushthrough,
     )
@@ -1648,7 +1712,7 @@ push_chunk!(
     lsl_push_chunk_strtp,
     lsl_push_chunk_strtnp,
     *const c_char,
-    |d: *const *const c_char, i: usize| Value::Str(cstr(*d.add(i)).into_bytes())
+    |d: *const *const c_char, i: usize| Value::Str(cstr_bytes(*d.add(i)))
 );
 
 // ---------------------------------------------------------------------------
@@ -1683,8 +1747,8 @@ pub unsafe extern "C" fn lsl_resolve_all(
 ) -> i32 {
     let found = labstream_net::resolve(
         &format!("session_id='{}'", session_id()),
-        1,
-        Duration::from_secs_f64(wait_time.max(0.1)),
+        0,
+        safe_timeout(wait_time).max(Duration::from_millis(100)),
     )
     .unwrap_or_default();
     fill_results(found, buffer, buffer_elements)
@@ -1707,8 +1771,8 @@ pub unsafe extern "C" fn lsl_resolve_byprop(
     let q = labstream_net::build_property_query(&session_id(), &cstr(prop), &cstr(value));
     let found = labstream_net::resolve(
         &q,
-        minimum.max(1) as usize,
-        Duration::from_secs_f64(timeout.max(0.1)),
+        minimum.max(0) as usize,
+        safe_timeout(timeout).max(Duration::from_millis(100)),
     )
     .unwrap_or_default();
     fill_results(found, buffer, buffer_elements)
@@ -1726,10 +1790,16 @@ pub unsafe extern "C" fn lsl_resolve_bypred(
     minimum: c_int,
     timeout: c_double,
 ) -> i32 {
+    let p = cstr(pred);
+    let q = if p.is_empty() {
+        format!("session_id='{}'", session_id())
+    } else {
+        format!("session_id='{}' and {p}", session_id())
+    };
     let found = labstream_net::resolve(
-        &cstr(pred),
-        minimum.max(1) as usize,
-        Duration::from_secs_f64(timeout.max(0.1)),
+        &q,
+        minimum.max(0) as usize,
+        safe_timeout(timeout).max(Duration::from_millis(100)),
     )
     .unwrap_or_default();
     fill_results(found, buffer, buffer_elements)
@@ -1787,7 +1857,7 @@ fn session_id() -> String {
 
 fn make_resolver(query: String, forget_after: c_double) -> lsl_continuous_resolver {
     // liblsl treats a value of zero or below as "keep every stream".
-    let forget = if forget_after > 0.0 {
+    let forget = if forget_after.is_finite() && forget_after > 0.0 {
         forget_after
     } else {
         f64::INFINITY
@@ -1874,6 +1944,7 @@ pub unsafe extern "C" fn lsl_create_inlet_ex(
         recover: recover != 0,
         selection: None,
         postproc: 0,
+        device_delay: None,
         halftime: 90.0,
         scratch: Vec::new(),
     })) as lsl_inlet
@@ -1933,6 +2004,7 @@ pub unsafe extern "C" fn labstream_create_inlet_selected(
         recover: recover != 0,
         selection,
         postproc: 0,
+        device_delay: None,
         halftime: 90.0,
         scratch: Vec::new(),
     })) as lsl_inlet
@@ -1965,14 +2037,12 @@ pub unsafe extern "C" fn lsl_open_stream(inlet: lsl_inlet, timeout: c_double, ec
             return;
         }
     };
+    let code = match b.ensure_open(timeout, false) {
+        Ok(()) => LSL_NO_ERROR,
+        Err(code) => code,
+    };
     if !ec.is_null() {
-        *ec = if b.ensure_open(timeout) {
-            LSL_NO_ERROR
-        } else {
-            LSL_TIMEOUT_ERROR
-        };
-    } else {
-        b.ensure_open(timeout);
+        *ec = code;
     }
 }
 
@@ -2006,33 +2076,67 @@ pub unsafe extern "C" fn lsl_get_fullinfo(
             return std::ptr::null_mut();
         }
     };
-    if !ec.is_null() {
-        *ec = LSL_NO_ERROR;
-    }
     // The short description that discovery returned carries no tree. The tree
     // travels on the data port, so ask for it there. `src/info_receiver.cpp`.
-    let dur = Duration::from_secs_f64(timeout.max(0.1));
-    let info = if let Some(i) = b.inlet.as_ref() {
+    let dur = safe_timeout(timeout);
+    if dur.is_zero() {
+        if !ec.is_null() {
+            *ec = LSL_TIMEOUT_ERROR;
+        }
+        return std::ptr::null_mut();
+    }
+    if let Some(i) = b.inlet.as_ref() {
+        if i.is_lost() {
+            if !ec.is_null() {
+                *ec = LSL_LOST_ERROR;
+            }
+            return std::ptr::null_mut();
+        }
         match i.fullinfo(dur) {
-            Ok(full) => full,
-            Err(_) => i.info().clone(),
+            Ok(full) => {
+                if !ec.is_null() {
+                    *ec = LSL_NO_ERROR;
+                }
+                InfoBox::new(full) as lsl_streaminfo
+            }
+            Err(e) => {
+                if !ec.is_null() {
+                    *ec = if i.is_lost()
+                        || (is_connection_lost_err(&e) && (!b.recover || !b.info.is_recoverable()))
+                    {
+                        LSL_LOST_ERROR
+                    } else {
+                        LSL_TIMEOUT_ERROR
+                    };
+                }
+                std::ptr::null_mut()
+            }
         }
     } else {
         match labstream_net::read_fullinfo(&b.info, dur) {
-            Ok(full) => match &b.selection {
-                Some(sel) => full.apply_selection(sel),
-                None => full,
-            },
-            // liblsl blocks until the whole description arrives and reports a
-            // timeout. A failure here leaves the short description, which holds
-            // every field except the tree.
-            Err(_) => match &b.selection {
-                Some(sel) => b.info.apply_selection(sel),
-                None => b.info.clone(),
-            },
+            Ok(full) => {
+                let info = match &b.selection {
+                    Some(sel) => full.apply_selection(sel),
+                    None => full,
+                };
+                if !ec.is_null() {
+                    *ec = LSL_NO_ERROR;
+                }
+                InfoBox::new(info) as lsl_streaminfo
+            }
+            Err(e) => {
+                if !ec.is_null() {
+                    *ec = if is_connection_lost_err(&e) && (!b.recover || !b.info.is_recoverable())
+                    {
+                        LSL_LOST_ERROR
+                    } else {
+                        LSL_TIMEOUT_ERROR
+                    };
+                }
+                std::ptr::null_mut()
+            }
         }
-    };
-    InfoBox::new(info) as lsl_streaminfo
+    }
 }
 
 /// Choose the post-processing stages. SPEC.md 8.5.
@@ -2053,6 +2157,43 @@ pub unsafe extern "C" fn lsl_set_postprocessing(inlet: lsl_inlet, flags: u32) ->
     }
 }
 
+unsafe fn time_correction_inner(
+    inlet: lsl_inlet,
+    timeout: c_double,
+) -> Result<(f64, f64, f64), i32> {
+    let b = match (inlet as *mut InletBox).as_ref() {
+        Some(b) => b,
+        None => return Err(LSL_ARGUMENT_ERROR),
+    };
+    let t = safe_timeout(timeout);
+    match b.inlet.as_ref() {
+        Some(i) => {
+            // In liblsl, `src/time_receiver.cpp:72` reports `lsl_lost_error`
+            // once the stream is lost.
+            if i.is_lost() {
+                return Err(LSL_LOST_ERROR);
+            }
+            match i.wait_for_time_correction_ex(t) {
+                Some(m) => Ok(m),
+                None => Err(if i.is_lost() {
+                    LSL_LOST_ERROR
+                } else {
+                    LSL_TIMEOUT_ERROR
+                }),
+            }
+        }
+        None => {
+            if t.is_zero() {
+                return Err(LSL_TIMEOUT_ERROR);
+            }
+            match labstream_net::measure_time_correction(&b.info, t) {
+                Some(m) => Ok(m),
+                None => Err(LSL_TIMEOUT_ERROR),
+            }
+        }
+    }
+}
+
 /// The measured offset between the two clocks. SPEC.md 3.
 ///
 /// # Safety
@@ -2063,48 +2204,16 @@ pub unsafe extern "C" fn lsl_time_correction(
     timeout: c_double,
     ec: *mut i32,
 ) -> c_double {
-    let b = match (inlet as *mut InletBox).as_ref() {
-        Some(b) => b,
-        None => {
+    match time_correction_inner(inlet, timeout) {
+        Ok((offset, _, _)) => {
             if !ec.is_null() {
-                *ec = LSL_ARGUMENT_ERROR;
+                *ec = LSL_NO_ERROR;
             }
-            return 0.0;
+            offset
         }
-    };
-    match b.inlet.as_ref() {
-        Some(i) => {
-            // In liblsl, `src/time_receiver.cpp:72` reports `lsl_lost_error`
-            // once the stream is lost.
-            if i.is_lost() {
-                if !ec.is_null() {
-                    *ec = LSL_LOST_ERROR;
-                }
-                return 0.0;
-            }
-            let t = Duration::from_secs_f64(if timeout <= 0.0 { 5.0 } else { timeout });
-            match i.wait_for_time_correction(t) {
-                Some(v) => {
-                    if !ec.is_null() {
-                        *ec = LSL_NO_ERROR;
-                    }
-                    v
-                }
-                None => {
-                    if !ec.is_null() {
-                        *ec = if i.is_lost() {
-                            LSL_LOST_ERROR
-                        } else {
-                            LSL_TIMEOUT_ERROR
-                        };
-                    }
-                    0.0
-                }
-            }
-        }
-        None => {
+        Err(code) => {
             if !ec.is_null() {
-                *ec = LSL_LOST_ERROR;
+                *ec = code;
             }
             0.0
         }
@@ -2234,7 +2343,12 @@ unsafe fn pull_packed_numeric<T>(
         }
         return 0.0;
     }
-    b.ensure_open(timeout);
+    if let Err(code) = b.ensure_open(timeout, true) {
+        if !ec.is_null() {
+            *ec = code;
+        }
+        return 0.0;
+    }
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -2247,7 +2361,7 @@ unsafe fn pull_packed_numeric<T>(
     let cap = buffer_elements.max(0) as usize;
     let width = std::mem::size_of::<T>();
     let dst = std::slice::from_raw_parts_mut(buffer as *mut u8, cap * width);
-    match i.pull_numeric_into(format, dst, Duration::from_secs_f64(timeout.max(0.0))) {
+    match i.pull_numeric_into(format, dst, safe_timeout(timeout)) {
         Ok(Some(ts)) => {
             if !ec.is_null() {
                 *ec = LSL_NO_ERROR;
@@ -2292,7 +2406,12 @@ unsafe fn pull_typed(
         return 0.0;
     }
     // liblsl starts the reader on the first pull. `src/data_receiver.cpp:88`.
-    b.ensure_open(timeout);
+    if let Err(code) = b.ensure_open(timeout, true) {
+        if !ec.is_null() {
+            *ec = code;
+        }
+        return 0.0;
+    }
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -2302,7 +2421,7 @@ unsafe fn pull_typed(
             return 0.0;
         }
     };
-    match i.pull(Duration::from_secs_f64(timeout.max(0.0))) {
+    match i.pull(safe_timeout(timeout)) {
         Ok(Some(s)) => {
             for (k, v) in s.values.iter().enumerate().take(capacity) {
                 store(k, v);
@@ -2428,7 +2547,12 @@ unsafe fn pull_chunk_packed_numeric<T>(
         return 0;
     }
     let chans = b.info.channel_count as usize;
-    b.ensure_open(timeout);
+    if let Err(code) = b.ensure_open(timeout, true) {
+        if !ec.is_null() {
+            *ec = code;
+        }
+        return 0;
+    }
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -2444,7 +2568,11 @@ unsafe fn pull_chunk_packed_numeric<T>(
         }
         return 0;
     }
-    let room_samples = (data_elements as usize / chans).min(stamp_elements as usize);
+    let room_samples = if stamps.is_null() {
+        data_elements as usize / chans
+    } else {
+        (data_elements as usize / chans).min(stamp_elements as usize)
+    };
     if room_samples == 0 {
         if !ec.is_null() {
             *ec = LSL_NO_ERROR;
@@ -2452,11 +2580,7 @@ unsafe fn pull_chunk_packed_numeric<T>(
         return 0;
     }
     b.scratch.clear();
-    let got = match i.pull_chunk_packed(
-        &mut b.scratch,
-        room_samples,
-        Duration::from_secs_f64(timeout.max(0.0)),
-    ) {
+    let got = match i.pull_chunk_packed(&mut b.scratch, room_samples, safe_timeout(timeout)) {
         Ok(n) => n,
         Err(_) => {
             if !ec.is_null() {
@@ -2511,7 +2635,12 @@ unsafe fn pull_chunk_typed(
     }
     let chans = b.info.channel_count as usize;
     // liblsl starts the reader on the first pull. `src/data_receiver.cpp:88`.
-    b.ensure_open(timeout);
+    if let Err(code) = b.ensure_open(timeout, true) {
+        if !ec.is_null() {
+            *ec = code;
+        }
+        return 0;
+    }
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -2527,11 +2656,15 @@ unsafe fn pull_chunk_typed(
         }
         return 0;
     }
-    let room_samples = (data_elements as usize / chans).min(stamp_elements as usize);
+    let room_samples = if stamps.is_null() {
+        data_elements as usize / chans
+    } else {
+        (data_elements as usize / chans).min(stamp_elements as usize)
+    };
     let mut written = 0usize;
     // The first sample waits for the timeout. Every later one is taken only if
     // it is already there, so a chunk read never waits once per sample.
-    let mut wait = Duration::from_secs_f64(timeout.max(0.0));
+    let mut wait = safe_timeout(timeout);
     while written < room_samples {
         match i.pull(wait) {
             Ok(Some(s)) => {
@@ -3022,7 +3155,12 @@ pub unsafe extern "C" fn lsl_pull_sample_v(
         }
         return 0.0;
     }
-    b.ensure_open(timeout);
+    if let Err(code) = b.ensure_open(timeout, true) {
+        if !ec.is_null() {
+            *ec = code;
+        }
+        return 0.0;
+    }
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -3032,7 +3170,7 @@ pub unsafe extern "C" fn lsl_pull_sample_v(
             return 0.0;
         }
     };
-    match i.pull_packed(Duration::from_secs_f64(timeout.max(0.0))) {
+    match i.pull_packed(safe_timeout(timeout)) {
         Ok(Some(s)) => {
             if let Some(bytes) = s.as_numeric_bytes(format) {
                 let copy_bytes = bytes.len().min(need);
@@ -3375,27 +3513,32 @@ pub unsafe extern "C" fn lsl_time_correction_ex(
     timeout: c_double,
     ec: *mut i32,
 ) -> c_double {
-    let offset = lsl_time_correction(inlet, timeout, ec);
-    if let Some(b) = (inlet as *mut InletBox).as_ref() {
-        if let Some(i) = b.inlet.as_ref() {
-            if !uncertainty.is_null() {
-                *uncertainty = i.time_uncertainty().unwrap_or(0.0);
-            }
+    match time_correction_inner(inlet, timeout) {
+        Ok((offset, remote, unc)) => {
             if !remote_time.is_null() {
-                // The remote clock reading that belongs to this offset is the
-                // local clock moved by it.
-                *remote_time = labstream_net::clock() - offset;
+                *remote_time = remote;
             }
-            return offset;
+            if !uncertainty.is_null() {
+                *uncertainty = unc;
+            }
+            if !ec.is_null() {
+                *ec = LSL_NO_ERROR;
+            }
+            offset
+        }
+        Err(code) => {
+            if !remote_time.is_null() {
+                *remote_time = 0.0;
+            }
+            if !uncertainty.is_null() {
+                *uncertainty = 0.0;
+            }
+            if !ec.is_null() {
+                *ec = code;
+            }
+            0.0
         }
     }
-    if !uncertainty.is_null() {
-        *uncertainty = 0.0;
-    }
-    if !remote_time.is_null() {
-        *remote_time = 0.0;
-    }
-    offset
 }
 
 /// Gap kind for samples lost on the outlet or network (`GapKind::Lost`).
@@ -3815,6 +3958,7 @@ pub unsafe extern "C" fn labstream_inlet_set_device_delay(
     if !delay_s.is_finite() {
         return LSL_ARGUMENT_ERROR;
     }
+    b.device_delay = Some(delay_s);
     if let Some(i) = b.inlet.as_mut() {
         i.set_device_delay(delay_s);
     }
@@ -3822,7 +3966,7 @@ pub unsafe extern "C" fn labstream_inlet_set_device_delay(
 }
 
 /// Return the device delay (in seconds) configured on `inlet`, or `0.0` when
-/// not open or unset.
+/// unset.
 ///
 /// # Safety
 /// `inlet` must be null or a valid handle from this library.
@@ -3831,7 +3975,9 @@ pub unsafe extern "C" fn labstream_inlet_device_delay(inlet: lsl_inlet) -> c_dou
     let Some(b) = (inlet as *mut InletBox).as_ref() else {
         return 0.0;
     };
-    b.inlet.as_ref().map_or(0.0, |i| i.device_delay())
+    b.inlet
+        .as_ref()
+        .map_or(b.device_delay.unwrap_or(0.0), |i| i.device_delay())
 }
 
 /// Emit a live metadata update (`key`, `value`, `timestamp`; `0.0` uses local
@@ -4120,7 +4266,7 @@ pub unsafe extern "C" fn labstream_sync_create(
     if infos.is_null() || count == 0 || !output_rate.is_finite() || output_rate <= 0.0 {
         return std::ptr::null_mut();
     }
-    let dur = Duration::from_secs_f64(timeout.max(0.1));
+    let dur = safe_timeout(timeout).max(Duration::from_millis(100));
     let mut inlets = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
         let info_ptr = *infos.add(i);
@@ -4183,7 +4329,7 @@ pub unsafe extern "C" fn labstream_sync_pull(
         return LSL_ARGUMENT_ERROR;
     }
     let mut aligned = Vec::with_capacity(max_samples as usize);
-    let dur = Duration::from_secs_f64(timeout.max(0.0));
+    let dur = safe_timeout(timeout);
     let n = match g.pull(&mut aligned, max_samples as usize, dur) {
         Ok(n) => n,
         Err(_) => return LSL_LOST_ERROR,
@@ -4227,7 +4373,7 @@ pub unsafe extern "C" fn labstream_doctor_json(
 ) -> *mut c_char {
     let mut opts = labstream_net::doctor::Options::default();
     if timeout.is_finite() && timeout > 0.0 {
-        opts.timeout = Duration::from_secs_f64(timeout);
+        opts.timeout = safe_timeout(timeout);
     }
     let raw_peers = cstr(peers);
     for peer in raw_peers.split(',') {
@@ -5386,5 +5532,338 @@ mod tests {
             c_double,
             c_int,
         ) -> i32 = lsl_push_chunk_buftp;
+    }
+
+    #[test]
+    fn capi_time_correction_works_before_open_and_after_close() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiTimeCorr\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capitimecorr\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            assert!(!outlet.is_null());
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 1);
+            assert!(!inlet.is_null());
+
+            // Before open_stream: time_correction and time_correction_ex succeed.
+            let mut ec = -99;
+            let mut remote = -1.0;
+            let mut unc = -1.0;
+            let off = lsl_time_correction_ex(inlet, &mut remote, &mut unc, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert!(off.abs() < 0.5);
+            assert!(remote > 0.0);
+            assert!((0.0..0.5).contains(&unc));
+
+            // Open and then close, then call time_correction again.
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            lsl_close_stream(inlet);
+
+            let off2 = lsl_time_correction(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert!(off2.abs() < 0.5);
+
+            // Zero timeout on unopened inlet reports timeout and zeroes out-params.
+            remote = 123.0;
+            unc = 456.0;
+            let off3 = lsl_time_correction_ex(inlet, &mut remote, &mut unc, 0.0, &mut ec);
+            assert_eq!(ec, LSL_TIMEOUT_ERROR);
+            assert_eq!(off3, 0.0);
+            assert_eq!(remote, 0.0);
+            assert_eq!(unc, 0.0);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_pull_chunk_with_null_timestamps_returns_samples() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiNullStamps\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                2,
+                100.0,
+                Format::Float32 as c_int,
+                b"capinullstamps\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 2.0), 1);
+
+            let s1 = [1.0f32, 2.0];
+            let s2 = [3.0f32, 4.0];
+            assert_eq!(lsl_push_sample_f(outlet, s1.as_ptr()), LSL_NO_ERROR);
+            assert_eq!(lsl_push_sample_f(outlet, s2.as_ptr()), LSL_NO_ERROR);
+
+            let mut buf = [0.0f32; 4];
+            let mut total = 0usize;
+            for _ in 0..20 {
+                if total == 4 {
+                    break;
+                }
+                let got = lsl_pull_chunk_f(
+                    inlet,
+                    buf[total..].as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    (4 - total) as c_ulong,
+                    0,
+                    0.5,
+                    &mut ec,
+                ) as usize;
+                assert_eq!(ec, LSL_NO_ERROR);
+                total += got;
+            }
+            assert_eq!(total, 4);
+            assert_eq!(buf, [1.0, 2.0, 3.0, 4.0]);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+
+            // Also verify typed string chunk pull with null timestamps.
+            let sinfo = lsl_create_streaminfo(
+                b"CapiNullStampsStr\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capinullstampsstr\0".as_ptr() as *const c_char,
+            );
+            let soutlet = lsl_create_outlet(sinfo, 0, 360);
+            let sfull = lsl_get_info(soutlet);
+            let sinlet = lsl_create_inlet(sfull, 360, 0, 0);
+            lsl_open_stream(sinlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(soutlet, 2.0), 1);
+
+            let m = b"evt\0".as_ptr() as *const c_char;
+            assert_eq!(lsl_push_sample_str(soutlet, &m), LSL_NO_ERROR);
+
+            let mut out = [std::ptr::null_mut::<c_char>(); 4];
+            let got = lsl_pull_chunk_str(
+                sinlet,
+                out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                4,
+                0,
+                1.0,
+                &mut ec,
+            ) as usize;
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(got, 1);
+            assert_eq!(cstr(out[0]), "evt");
+            lsl_destroy_string(out[0]);
+
+            lsl_destroy_inlet(sinlet);
+            lsl_destroy_streaminfo(sfull);
+            lsl_destroy_outlet(soutlet);
+            lsl_destroy_streaminfo(sinfo);
+        }
+    }
+
+    #[test]
+    fn capi_get_fullinfo_returns_null_on_error_and_open_distinguishes_lost_vs_timeout() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiLostFullinfo\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capilostfullinfo\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            // Destroy outlet so its TCP port refuses connections.
+            lsl_destroy_outlet(outlet);
+
+            let inlet_no_rec = lsl_create_inlet(full, 360, 0, 0);
+            let mut ec = -99;
+
+            // Zero timeout returns timeout without connecting.
+            lsl_open_stream(inlet_no_rec, 0.0, &mut ec);
+            assert_eq!(ec, LSL_TIMEOUT_ERROR);
+
+            // Non-finite and huge timeouts do not panic.
+            lsl_open_stream(inlet_no_rec, f64::NAN, &mut ec);
+            assert_eq!(ec, LSL_TIMEOUT_ERROR);
+            assert_eq!(
+                lsl_get_fullinfo(inlet_no_rec, f64::NAN, &mut ec),
+                std::ptr::null_mut()
+            );
+            assert_eq!(ec, LSL_TIMEOUT_ERROR);
+
+            // Non-recovering open against dead outlet returns LSL_LOST_ERROR.
+            lsl_open_stream(inlet_no_rec, 0.5, &mut ec);
+            assert_eq!(ec, LSL_LOST_ERROR);
+
+            // lsl_get_fullinfo against dead outlet returns null + LSL_LOST_ERROR.
+            let got = lsl_get_fullinfo(inlet_no_rec, 0.5, &mut ec);
+            assert!(got.is_null());
+            assert_eq!(ec, LSL_LOST_ERROR);
+
+            // Recovering open against dead outlet returns LSL_TIMEOUT_ERROR.
+            let inlet_rec = lsl_create_inlet(full, 360, 0, 1);
+            lsl_open_stream(inlet_rec, 0.2, &mut ec);
+            assert_eq!(ec, LSL_TIMEOUT_ERROR);
+            let got_rec = lsl_get_fullinfo(inlet_rec, 0.2, &mut ec);
+            assert!(got_rec.is_null());
+            assert_eq!(ec, LSL_TIMEOUT_ERROR);
+
+            // Huge timeout does not panic on wait_for_consumers or pull.
+            let mut sample = 0.0f32;
+            let _ = lsl_pull_sample_f(inlet_no_rec, &mut sample, 1, f64::INFINITY, &mut ec);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            let _ = lsl_pull_sample_f(inlet_no_rec, &mut sample, 1, 1e300, &mut ec);
+            assert_eq!(ec, LSL_LOST_ERROR);
+
+            lsl_destroy_inlet(inlet_rec);
+            lsl_destroy_inlet(inlet_no_rec);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_resolve_all_waits_and_bypred_filters_session() {
+        unsafe {
+            let info1 = lsl_create_streaminfo(
+                b"CapiResAllA\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capiresalla\0".as_ptr() as *const c_char,
+            );
+            let info2 = lsl_create_streaminfo(
+                b"CapiResAllB\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capiresallb\0".as_ptr() as *const c_char,
+            );
+            let out1 = lsl_create_outlet(info1, 0, 360);
+            let out2 = lsl_create_outlet(info2, 0, 360);
+
+            let mut results = [std::ptr::null_mut::<c_void>(); 16];
+            let n = lsl_resolve_all(results.as_mut_ptr(), 16, 0.4);
+            let mut names = Vec::new();
+            for &h in results.iter().take(n.max(0) as usize) {
+                names.push(cstr(lsl_get_name(h)));
+                lsl_destroy_streaminfo(h);
+            }
+            assert!(
+                names.iter().any(|x| x == "CapiResAllA"),
+                "missing CapiResAllA in {names:?}"
+            );
+            assert!(
+                names.iter().any(|x| x == "CapiResAllB"),
+                "missing CapiResAllB in {names:?}"
+            );
+
+            // lsl_resolve_bypred enforces the current session_id.
+            let mut pred_res = [std::ptr::null_mut::<c_void>(); 4];
+            let pn = lsl_resolve_bypred(
+                pred_res.as_mut_ptr(),
+                4,
+                b"name='CapiResAllA'\0".as_ptr() as *const c_char,
+                1,
+                1.0,
+            );
+            assert!(pn >= 1);
+            for &h in pred_res.iter().take(pn.max(0) as usize) {
+                lsl_destroy_streaminfo(h);
+            }
+
+            lsl_destroy_outlet(out2);
+            lsl_destroy_outlet(out1);
+            lsl_destroy_streaminfo(info2);
+            lsl_destroy_streaminfo(info1);
+        }
+    }
+
+    #[test]
+    fn capi_push_str_preserves_non_utf8_bytes() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiRawBytes\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capirawbytes\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 2.0), 1);
+
+            let raw: [u8; 4] = [0xff, 0xfe, 0x41, 0x00];
+            let ptr = raw.as_ptr() as *const c_char;
+            assert_eq!(lsl_push_sample_str(outlet, &ptr), LSL_NO_ERROR);
+
+            let mut out = [std::ptr::null_mut::<c_char>(); 1];
+            let ts = lsl_pull_sample_str(inlet, out.as_mut_ptr(), 1, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert!(ts > 0.0);
+            assert!(!out[0].is_null());
+            let got = CStr::from_ptr(out[0]).to_bytes();
+            assert_eq!(got, &[0xff, 0xfe, 0x41]);
+            lsl_destroy_string(out[0]);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_inlet_set_device_delay_persists_before_open() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiDevDelayPreOpen\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capidevdelaypreopen\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            assert_eq!(labstream_inlet_set_device_delay(inlet, 0.042), LSL_NO_ERROR);
+            assert!((labstream_inlet_device_delay(inlet) - 0.042).abs() < 1e-9);
+
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert!((labstream_inlet_device_delay(inlet) - 0.042).abs() < 1e-9);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
     }
 }

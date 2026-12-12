@@ -34,13 +34,13 @@ pub fn resolve(query: &str, minimum: usize, timeout: Duration) -> std::io::Resul
         let run_fallback = match cfg.fallback_discovery {
             config::FallbackDiscovery::Off => false,
             config::FallbackDiscovery::Subnet => true,
-            config::FallbackDiscovery::Auto => round > 0 && found.len() < minimum,
+            config::FallbackDiscovery::Auto => round > 0 && (minimum == 0 || found.len() < minimum),
         };
         if !run_fallback {
             let left = end.saturating_duration_since(Instant::now());
             let window = left.min(Duration::from_millis(300));
             collect_into(&mut wave, window, &mut found);
-            if found.len() >= minimum {
+            if minimum > 0 && found.len() >= minimum {
                 return Ok(found);
             }
         } else {
@@ -49,7 +49,7 @@ pub fn resolve(query: &str, minimum: usize, timeout: Duration) -> std::io::Resul
             let left = end.saturating_duration_since(Instant::now());
             let fast_window = left.min(Duration::from_millis(150));
             collect_into(&mut wave, fast_window, &mut found);
-            if found.len() >= minimum {
+            if minimum > 0 && found.len() >= minimum {
                 return Ok(found);
             }
 
@@ -60,7 +60,7 @@ pub fn resolve(query: &str, minimum: usize, timeout: Duration) -> std::io::Resul
                 let left = end.saturating_duration_since(Instant::now());
                 let sub_window = left.min(Duration::from_millis(150));
                 collect_into(&mut wave, sub_window, &mut found);
-                if found.len() >= minimum {
+                if minimum > 0 && found.len() >= minimum {
                     return Ok(found);
                 }
             }
@@ -69,7 +69,7 @@ pub fn resolve(query: &str, minimum: usize, timeout: Duration) -> std::io::Resul
                 let left = end.saturating_duration_since(Instant::now());
                 let sub_window = left.min(Duration::from_millis(150));
                 collect_into(&mut wave, sub_window, &mut found);
-                if found.len() >= minimum {
+                if minimum > 0 && found.len() >= minimum {
                     return Ok(found);
                 }
             }
@@ -85,7 +85,7 @@ pub fn resolve(query: &str, minimum: usize, timeout: Duration) -> std::io::Resul
                         found.push(info);
                     }
                 }
-                if found.len() >= minimum {
+                if minimum > 0 && found.len() >= minimum {
                     return Ok(found);
                 }
             }
@@ -986,6 +986,12 @@ impl Inlet {
     /// Wait for a first offset measurement.
     pub fn wait_for_time_correction(&self, timeout: Duration) -> Option<f64> {
         self.clock.wait(timeout)
+    }
+
+    /// Wait for a first offset measurement and return `(offset, remote_time, uncertainty)`.
+    pub fn wait_for_time_correction_ex(&self, timeout: Duration) -> Option<(f64, f64, f64)> {
+        self.clock.wait(timeout)?;
+        self.clock.measurement()
     }
 
     /// The round-trip time of the estimate that the offset came from.
@@ -2539,6 +2545,24 @@ pub fn read_fullinfo(known: &StreamInfo, timeout: Duration) -> std::io::Result<S
     let mut text = String::new();
     stream.read_to_string(&mut text)?;
     StreamInfo::from_fullinfo_xml(&text).map_err(std::io::Error::other)
+}
+
+/// Measure one standalone clock offset `(offset, remote_time, uncertainty)`
+/// against the UDP service port of `info`.
+///
+/// In liblsl, `src/time_receiver.cpp:56-77` runs clock sync independently of
+/// `open_stream()`.
+pub fn measure_time_correction(info: &StreamInfo, timeout: Duration) -> Option<(f64, f64, f64)> {
+    let target = service_endpoint(info)?;
+    let clock = Arc::new(ClockState::default());
+    let seed = Arc::new(Mutex::new(
+        std::process::id() as u64 ^ 0x9E37_79B9_7F4A_7C15,
+    ));
+    crate::clock::start(target, Arc::clone(&clock), seed);
+    let _ = clock.wait(timeout);
+    let res = clock.measurement();
+    clock.stop();
+    res
 }
 
 /// True when the connection of this client uses `seq/1`.
