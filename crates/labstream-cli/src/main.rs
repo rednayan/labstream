@@ -23,6 +23,29 @@ use labstream_net::doctor::{self, Options};
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Maximum accepted CLI duration (10 years) so `Duration::from_secs_f64` never
+/// panics on huge values like `1e20`.
+pub(crate) const MAX_CLI_DURATION_SECS: f64 = 315_360_000.0;
+
+pub(crate) fn parse_duration_secs(
+    raw: &str,
+    flag: &str,
+    allow_zero: bool,
+) -> Result<Duration, String> {
+    let secs: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {flag} value: {raw}"))?;
+    let valid = if allow_zero {
+        secs.is_finite() && (0.0..=MAX_CLI_DURATION_SECS).contains(&secs)
+    } else {
+        secs.is_finite() && secs > 0.0 && secs <= MAX_CLI_DURATION_SECS
+    };
+    if !valid {
+        return Err(format!("{flag} value out of range: {raw}"));
+    }
+    Ok(Duration::from_secs_f64(secs))
+}
+
 fn usage() -> &'static str {
     "Usage:
   labstream <COMMAND> [OPTIONS]
@@ -74,13 +97,7 @@ fn parse_doctor_args(args: &[String]) -> Result<(Options, bool, bool), String> {
                 let value = args
                     .get(i)
                     .ok_or_else(|| "missing value after --timeout".to_string())?;
-                let secs: f64 = value
-                    .parse()
-                    .map_err(|_| format!("invalid timeout value: {value}"))?;
-                if !secs.is_finite() || secs <= 0.0 {
-                    return Err(format!("timeout must be a positive number: {value}"));
-                }
-                opts.timeout = Duration::from_secs_f64(secs);
+                opts.timeout = parse_duration_secs(value, "--timeout", false)?;
             }
             other => {
                 if let Some(value) = other.strip_prefix("--peer=") {
@@ -91,13 +108,7 @@ fn parse_doctor_args(args: &[String]) -> Result<(Options, bool, bool), String> {
                         }
                     }
                 } else if let Some(value) = other.strip_prefix("--timeout=") {
-                    let secs: f64 = value
-                        .parse()
-                        .map_err(|_| format!("invalid timeout value: {value}"))?;
-                    if !secs.is_finite() || secs <= 0.0 {
-                        return Err(format!("timeout must be a positive number: {value}"));
-                    }
-                    opts.timeout = Duration::from_secs_f64(secs);
+                    opts.timeout = parse_duration_secs(value, "--timeout", false)?;
                 } else {
                     return Err(format!("unknown argument: {other}"));
                 }

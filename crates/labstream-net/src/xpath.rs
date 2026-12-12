@@ -130,13 +130,19 @@ fn lex(text: &str) -> Option<Vec<Token>> {
 }
 
 #[derive(Debug, Clone)]
+struct Step {
+    descendant: bool,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
 enum Expr {
     Number(f64),
     Str(String),
-    /// A path of element names. `descendant` marks a leading `//`.
+    /// A path of element steps. `absolute` marks a leading `/` or `//`.
     Path {
-        descendant: bool,
-        steps: Vec<String>,
+        absolute: bool,
+        steps: Vec<Step>,
     },
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Negate(Box<Expr>),
@@ -280,17 +286,24 @@ impl Parser {
             }
             Some(Token::Sym("//")) => {
                 self.at += 1;
-                let steps = self.steps()?;
+                let steps = self.steps(true)?;
                 Some(Expr::Path {
-                    descendant: true,
+                    absolute: true,
                     steps,
                 })
             }
             Some(Token::Sym("/")) => {
                 self.at += 1;
-                let steps = self.steps()?;
+                let steps = self.steps(false)?;
                 Some(Expr::Path {
-                    descendant: false,
+                    absolute: true,
+                    steps,
+                })
+            }
+            Some(Token::Sym("*")) => {
+                let steps = self.steps(false)?;
+                Some(Expr::Path {
+                    absolute: false,
                     steps,
                 })
             }
@@ -313,9 +326,9 @@ impl Parser {
                     }
                     return Some(Expr::Call(word, args));
                 }
-                let steps = self.steps()?;
+                let steps = self.steps(false)?;
                 Some(Expr::Path {
-                    descendant: false,
+                    absolute: false,
                     steps,
                 })
             }
@@ -323,22 +336,28 @@ impl Parser {
         }
     }
 
-    /// One or more element names, divided by `/`.
-    fn steps(&mut self) -> Option<Vec<String>> {
+    /// One or more element steps, divided by `/` or `//`.
+    fn steps(&mut self, first_descendant: bool) -> Option<Vec<Step>> {
         let mut out = Vec::new();
+        let mut descendant = first_descendant;
         loop {
-            match self.peek().cloned() {
+            let name = match self.peek().cloned() {
                 Some(Token::Name(w)) => {
                     self.at += 1;
-                    out.push(w);
+                    w
                 }
                 Some(Token::Sym("*")) => {
                     self.at += 1;
-                    out.push("*".to_string());
+                    "*".to_string()
                 }
                 _ => return None,
-            }
-            if !self.eat_sym("/") {
+            };
+            out.push(Step { descendant, name });
+            if self.eat_sym("//") {
+                descendant = true;
+            } else if self.eat_sym("/") {
+                descendant = false;
+            } else {
                 return Some(out);
             }
         }
@@ -430,21 +449,47 @@ fn number_to_string(n: f64) -> String {
 }
 
 /// Gather the nodes that a path names.
-fn walk(context: &Node, descendant: bool, steps: &[String]) -> Vec<String> {
-    // `//x` looks through the whole document. The context node is the root of
-    // the description here, so its own subtree is the whole document.
+fn walk(context: &Node, absolute: bool, steps: &[Step]) -> Vec<String> {
     let mut current: Vec<&Node> = vec![context];
-    if descendant {
-        let mut all = Vec::new();
-        collect(context, &mut all);
-        current = all;
-    }
     for (depth, step) in steps.iter().enumerate() {
         let mut next: Vec<&Node> = Vec::new();
-        for node in &current {
-            for child in &node.children {
-                if child.kind == Kind::Element && (step == "*" || &child.name == step) {
-                    next.push(child);
+        if depth == 0 && absolute {
+            if step.descendant {
+                let mut all = Vec::new();
+                collect(context, &mut all);
+                for node in all {
+                    if step.name == "*" || node.name == step.name {
+                        next.push(node);
+                    }
+                }
+            } else if context.kind == Kind::Element
+                && (step.name == "*" || context.name == step.name)
+            {
+                next.push(context);
+            }
+        } else if step.descendant {
+            let mut seen = std::collections::HashSet::new();
+            let mut all = Vec::new();
+            for node in &current {
+                for child in &node.children {
+                    if child.kind == Kind::Element {
+                        collect(child, &mut all);
+                    }
+                }
+            }
+            for node in all {
+                if (step.name == "*" || node.name == step.name) && seen.insert(node as *const Node)
+                {
+                    next.push(node);
+                }
+            }
+        } else {
+            for node in &current {
+                for child in &node.children {
+                    if child.kind == Kind::Element && (step.name == "*" || child.name == step.name)
+                    {
+                        next.push(child);
+                    }
                 }
             }
         }
@@ -527,7 +572,7 @@ fn eval(expr: &Expr, context: &Node) -> Option<Value> {
     Some(match expr {
         Expr::Number(n) => Value::Num(*n),
         Expr::Str(s) => Value::Str(s.clone()),
-        Expr::Path { descendant, steps } => Value::Nodes(walk(context, *descendant, steps)),
+        Expr::Path { absolute, steps } => Value::Nodes(walk(context, *absolute, steps)),
         Expr::Negate(inner) => Value::Num(-eval(inner, context)?.number()),
         Expr::Binary(op, a, b) => {
             // `and` and `or` stop as soon as the answer is known.
@@ -742,6 +787,23 @@ mod tests {
         assert!(!hit("missing_field"));
         assert!(hit("count(//name)=1"));
         assert!(hit("//v4data_port>0"));
+        assert!(hit("/info/name='XpTest'"));
+        assert!(!hit("/other/name='XpTest'"));
+        assert!(hit("//info"));
+        assert!(hit("count(*)>0"));
+    }
+
+    #[test]
+    fn mid_path_descendant_and_leading_wildcard() {
+        let tree = crate::desc::parse(
+            "<info><name>EEG</name><desc><channels><channel><label>Fp1</label></channel></channels></desc></info>",
+        )
+        .unwrap();
+        assert!(matches("desc//label='Fp1'", &tree));
+        assert!(matches("/info//label='Fp1'", &tree));
+        assert!(matches("*/channels/channel/label='Fp1'", &tree));
+        assert!(matches("count(*)=2", &tree));
+        assert!(matches("//info/name='EEG'", &tree));
     }
 
     #[test]

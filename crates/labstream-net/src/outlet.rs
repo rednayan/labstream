@@ -76,6 +76,17 @@ impl SyncWriter {
             SyncWriter::Encrypted(e) => e.flush(),
         }
     }
+
+    fn shutdown(&self) {
+        match self {
+            SyncWriter::Plain(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            SyncWriter::Encrypted(e) => {
+                let _ = e.get_ref().shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
 }
 
 /// One consumer of a blocking outlet.
@@ -538,6 +549,11 @@ impl Drop for Outlet {
     fn drop(&mut self) {
         *self.shared.stop.lock().unwrap() = true;
         self.shared.fanout.close();
+        let mut sync = self.shared.sync.lock().unwrap();
+        for c in &sync.list {
+            c.writer.shutdown();
+        }
+        sync.list.clear();
     }
 }
 
@@ -841,6 +857,9 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
                 return Ok(());
             }
             buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > 1 << 20 {
+                return Ok(());
+            }
         };
         if info.matches(&query) {
             stream.write_all(info.to_shortinfo_xml().as_bytes())?;
@@ -1382,6 +1401,37 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
 
     let meta_feed = initial_meta.map(|(gen, snap)| (&shared.fanout, gen, snap));
     let stop = || *shared.stop.lock().unwrap();
+    // On non-dgram TCP sessions, `feed_with` only writes to `stream`, so a
+    // short read timeout lets us peek for peer FIN/RST while idle without
+    // toggling `O_NONBLOCK` on the shared file description.
+    let peek_sock = if dgram.is_none() {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+        stream.try_clone().ok()
+    } else {
+        None
+    };
+    let check_peer = || -> bool {
+        let Some(ref sock) = peek_sock else {
+            return false;
+        };
+        let mut b = [0u8; 1];
+        match sock.peek(&mut b) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+        }
+    };
+    let peer_closed: Option<&dyn Fn() -> bool> = peek_sock.as_ref().map(|_| &check_peer as _);
     let sent = if let Some(key) = enc_key {
         let mut enc_stream = crate::enc::EncWriter::new(&mut stream, &key)?;
         // Send an empty authenticated frame immediately so mismatched PSKs are
@@ -1400,6 +1450,7 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
             dgram,
             selector,
             &stop,
+            peer_closed,
             trace,
         )
     } else {
@@ -1415,6 +1466,7 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
             dgram,
             selector,
             &stop,
+            peer_closed,
             trace,
         )
     };
@@ -1498,7 +1550,7 @@ fn feed<W: Write>(
     trace: bool,
 ) -> usize {
     feed_with(
-        queue, codec, out, max_chunk, numbered, false, None, None, None, None, stop, trace,
+        queue, codec, out, max_chunk, numbered, false, None, None, None, None, stop, None, trace,
     )
 }
 
@@ -1528,6 +1580,7 @@ fn feed_with<W: Write>(
     dgram: Option<crate::dgram_out::Setup>,
     mut selector: Option<labstream_proto::select::StreamSelector>,
     stop: &dyn Fn() -> bool,
+    peer_closed: Option<&dyn Fn() -> bool>,
     trace: bool,
 ) -> usize {
     let decimating = selector.as_ref().is_some_and(|s| s.param().decimate > 1);
@@ -1702,6 +1755,9 @@ fn feed_with<W: Write>(
             queue.pop_many_numbered_packed(&mut batch, usize::MAX, Duration::from_millis(200))
         };
         if taken == 0 {
+            if peer_closed.is_some_and(|f| f()) {
+                break;
+            }
             if let Some(f) = meta_fanout {
                 meta_scratch.clear();
                 f.read_metadata_since(&mut meta_cursor, &mut meta_scratch);
@@ -2276,6 +2332,7 @@ mod tests {
             None,
             None,
             stop,
+            None,
             false,
         );
         let mut deducer = labstream_wire::TimestampDeducer::new(RATE);
@@ -2558,5 +2615,38 @@ mod tests {
         let h = outlet.health();
         assert_eq!(h.consumers.len(), 1);
         assert_eq!(h.consumers[0].capacity, 4);
+    }
+
+    #[test]
+    fn idle_disconnected_tcp_consumer_is_cleaned_up_promptly() {
+        let info = StreamInfo::new("IdleCleanup", "Markers", 1, Format::String, 0.0);
+        let outlet = Outlet::new(info).expect("outlet");
+        let inlet = crate::Inlet::open_with_buffer(outlet.info(), Duration::from_secs(2), 16)
+            .expect("inlet");
+        assert!(outlet.wait_for_consumers(Duration::from_secs(2)));
+        assert_eq!(outlet.consumer_count(), 1);
+
+        drop(inlet);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while outlet.consumer_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(outlet.consumer_count(), 0);
+    }
+
+    #[test]
+    fn blocking_outlet_drop_closes_consumer_promptly() {
+        let info = StreamInfo::new("SyncDrop", "EEG", 1, Format::Float32, 100.0);
+        let outlet = Outlet::new_blocking(info).expect("blocking outlet");
+        let mut inlet = crate::Inlet::open_with_buffer(outlet.info(), Duration::from_secs(2), 16)
+            .expect("inlet");
+        assert!(outlet.wait_for_consumers(Duration::from_secs(2)));
+
+        drop(outlet);
+        let res = inlet.pull(Duration::from_secs(1));
+        assert!(
+            res.is_err(),
+            "expected lost/EOF error after blocking outlet drop"
+        );
     }
 }

@@ -164,6 +164,15 @@ pub fn measure_pulse_delays(
     device_samples: &[(f64, f64)],
     opts: &CalibrationOptions,
 ) -> Result<CalibrationResult, String> {
+    if !opts.min_delay_s.is_finite()
+        || !opts.max_delay_s.is_finite()
+        || opts.min_delay_s > opts.max_delay_s
+    {
+        return Err("min_delay_s and max_delay_s must be finite with min <= max".to_string());
+    }
+    if !opts.refractory_s.is_finite() || opts.refractory_s < 0.0 {
+        return Err("refractory_s must be finite and non-negative".to_string());
+    }
     if reference_times.is_empty() {
         return Err("no reference events recorded".to_string());
     }
@@ -291,6 +300,16 @@ pub fn calibrate_streams(
         ));
     }
 
+    if !opts.min_delay_s.is_finite()
+        || !opts.max_delay_s.is_finite()
+        || opts.min_delay_s > opts.max_delay_s
+    {
+        return Err("min_delay_s and max_delay_s must be finite with min <= max".to_string());
+    }
+    if !opts.refractory_s.is_finite() || opts.refractory_s < 0.0 {
+        return Err("refractory_s must be finite and non-negative".to_string());
+    }
+
     let mut dev_inlet = Inlet::open_with_buffer(device_info, Duration::from_secs(5), 65_536)
         .map_err(|e| format!("failed to open device stream: {e}"))?;
     let mut ref_inlet = Inlet::open_with_buffer(reference_info, Duration::from_secs(5), 16_384)
@@ -317,20 +336,46 @@ pub fn calibrate_streams(
 
     while Instant::now() < deadline {
         dev_batch.clear();
-        let _ = dev_inlet.pull_chunk(&mut dev_batch, 4096, Duration::from_millis(20));
+        match dev_inlet.pull_chunk(&mut dev_batch, 4096, Duration::from_millis(20)) {
+            Ok(_) => {}
+            Err(_) if tail_until.is_some() => break,
+            Err(e) => {
+                return Err(format!(
+                    "device stream disconnected during calibration: {e}"
+                ))
+            }
+        }
         for s in &dev_batch {
+            if !s.timestamp.is_finite() {
+                continue;
+            }
             if let Some(v) = s.values.get(opts.channel).and_then(value_as_f64) {
-                dev_samples.push((s.timestamp, v));
+                if v.is_finite() {
+                    dev_samples.push((s.timestamp, v));
+                }
             }
         }
 
         ref_batch.clear();
-        let _ = ref_inlet.pull_chunk(&mut ref_batch, 1024, Duration::ZERO);
+        match ref_inlet.pull_chunk(&mut ref_batch, 1024, Duration::ZERO) {
+            Ok(_) => {}
+            Err(_) if tail_until.is_some() => break,
+            Err(e) => {
+                return Err(format!(
+                    "reference stream disconnected during calibration: {e}"
+                ))
+            }
+        }
         for s in &ref_batch {
+            if !s.timestamp.is_finite() {
+                continue;
+            }
             if ref_is_string {
                 ref_times.push(s.timestamp);
             } else if let Some(v) = s.values.first().and_then(value_as_f64) {
-                ref_numeric.push((s.timestamp, v));
+                if v.is_finite() {
+                    ref_numeric.push((s.timestamp, v));
+                }
             }
         }
 
@@ -439,5 +484,38 @@ mod tests {
             res.delay_mean_s * 1000.0
         );
         assert!(res.delay_rms_s < 0.001);
+    }
+
+    #[test]
+    fn calibrate_rejects_nan_delay_and_stops_promptly_on_disconnect() {
+        let dev_info = StreamInfo::new("CalDiscDev", "EEG", 1, Format::Float32, 100.0);
+        let ref_info = StreamInfo::new("CalDiscRef", "Markers", 1, Format::String, 0.0);
+        let dev_out = crate::Outlet::new(dev_info).expect("dev outlet");
+        let ref_out = crate::Outlet::new(ref_info).expect("ref outlet");
+
+        // Non-finite max_delay_s returns Err without panicking.
+        let bad_opts = CalibrationOptions {
+            max_delay_s: f64::NAN,
+            ..CalibrationOptions::default()
+        };
+        assert!(calibrate_streams(dev_out.info(), ref_out.info(), &bad_opts).is_err());
+
+        // Disconnecting the device outlet aborts calibrate_streams promptly.
+        let dev_info_live = dev_out.info().clone();
+        let ref_info_live = ref_out.info().clone();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(dev_out);
+        });
+        let t0 = Instant::now();
+        let opts = CalibrationOptions {
+            timeout: Duration::from_secs(10),
+            ..CalibrationOptions::default()
+        };
+        let res = calibrate_streams(&dev_info_live, &ref_info_live, &opts);
+        closer.join().unwrap();
+        drop(ref_out);
+        assert!(res.is_err());
+        assert!(t0.elapsed() < Duration::from_secs(3));
     }
 }

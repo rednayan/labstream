@@ -99,25 +99,27 @@ pub fn parse_calibrate_args(args: &[String]) -> Result<(CalibrateArgs, bool), St
             }
             "--min-delay" => {
                 let v = next_val(&mut i, "--min-delay")?;
-                opts.min_delay_s = v
+                let f: f64 = v
                     .parse()
                     .map_err(|_| format!("invalid --min-delay value: {v}"))?;
+                if !f.is_finite() {
+                    return Err("--min-delay must be finite".to_string());
+                }
+                opts.min_delay_s = f;
             }
             "--max-delay" => {
                 let v = next_val(&mut i, "--max-delay")?;
-                opts.max_delay_s = v
+                let f: f64 = v
                     .parse()
                     .map_err(|_| format!("invalid --max-delay value: {v}"))?;
+                if !f.is_finite() {
+                    return Err("--max-delay must be finite".to_string());
+                }
+                opts.max_delay_s = f;
             }
             "--timeout" => {
                 let v = next_val(&mut i, "--timeout")?;
-                let secs: f64 = v
-                    .parse()
-                    .map_err(|_| format!("invalid --timeout value: {v}"))?;
-                if !secs.is_finite() || secs <= 0.0 {
-                    return Err("--timeout must be positive".to_string());
-                }
-                opts.timeout = Duration::from_secs_f64(secs);
+                opts.timeout = crate::parse_duration_secs(&v, "--timeout", false)?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -126,6 +128,9 @@ pub fn parse_calibrate_args(args: &[String]) -> Result<(CalibrateArgs, bool), St
 
     if device.is_empty() || reference.is_empty() {
         return Err("both --device and --reference are required".to_string());
+    }
+    if opts.min_delay_s > opts.max_delay_s {
+        return Err("--min-delay must be <= --max-delay".to_string());
     }
     Ok((
         CalibrateArgs {
@@ -254,5 +259,17 @@ mod tests {
 
         let missing = vec!["--device".to_string(), "OnlyOne".to_string()];
         assert!(parse_calibrate_args(&missing).is_err());
+
+        let bad_nan: Vec<String> = ["--device", "D", "--reference", "R", "--max-delay", "NaN"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse_calibrate_args(&bad_nan).is_err());
+
+        let bad_huge: Vec<String> = ["--device", "D", "--reference", "R", "--timeout", "1e20"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse_calibrate_args(&bad_huge).is_err());
     }
 }

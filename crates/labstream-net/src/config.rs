@@ -126,20 +126,41 @@ impl Ini {
 
 /// Read the longest leading run that looks like a number.
 fn leading_number(text: &str) -> Option<f64> {
-    let t = text.trim();
-    let mut end = 0;
-    for (i, c) in t.char_indices() {
-        let keep = c.is_ascii_digit()
-            || (i == 0 && (c == '-' || c == '+'))
-            || c == '.'
-            || c == 'e'
-            || c == 'E';
-        if !keep {
-            break;
-        }
-        end = i + c.len_utf8();
+    let b = text.trim_start().as_bytes();
+    let mut i = 0;
+    if matches!(b.get(i), Some(b'+' | b'-')) {
+        i += 1;
     }
-    t[..end].parse().ok()
+    let mut digits = 0usize;
+    while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
+        digits += 1;
+        i += 1;
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
+            digits += 1;
+            i += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let mut end = i;
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let exp_start = j;
+        while matches!(b.get(j), Some(c) if c.is_ascii_digit()) {
+            j += 1;
+        }
+        if j > exp_start {
+            end = j;
+        }
+    }
+    std::str::from_utf8(&b[..end]).ok()?.parse().ok()
 }
 
 /// When fallback discovery runs after multicast finds no stream.
@@ -694,5 +715,16 @@ mod tests {
         assert!(!Config::from_ini(&off, "test").allow_random_ports);
         let on = Ini::parse("[ports]\nAllowRandomPorts = 1\n").expect("a file");
         assert!(Config::from_ini(&on, "test").allow_random_ports);
+    }
+
+    #[test]
+    fn signed_scientific_notation_parses_in_config() {
+        let ini = Ini::parse("[tuning]\nTimeProbeInterval = 1e-3\nTimeProbeMaxRTT = 1.5e+02\n")
+            .expect("a file");
+        let c = Config::from_ini(&ini, "test");
+        assert!((c.time_probe_interval - 1e-3).abs() < 1e-12);
+        assert!((c.time_probe_max_rtt - 150.0).abs() < 1e-12);
+        assert!((leading_number("-2.5E-04").unwrap() + 2.5e-4).abs() < 1e-12);
+        assert!((leading_number("100echo").unwrap() - 100.0).abs() < 1e-12);
     }
 }

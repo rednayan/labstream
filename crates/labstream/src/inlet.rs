@@ -136,6 +136,13 @@ impl Inlet {
         &self.info
     }
 
+    /// Fetch the full XML description (`LSL:fullinfo`) from the connected
+    /// outlet, applying any active `select/1` projection.
+    pub fn full_info(&self, timeout: Duration) -> Result<StreamInfo, Error> {
+        let inner = self.inner.fullinfo(timeout)?;
+        Ok(StreamInfo { inner })
+    }
+
     /// The active `select/1` channel and rate selection, or `None` when the
     /// full stream is delivered.
     pub fn selection(&self) -> Option<labstream_net::SelectParam> {
@@ -542,9 +549,15 @@ impl<'a> Builder<'a> {
             labstream_net::Inlet::open_with_buffer(&self.info.inner, timeout, buffered)?
         };
         inner.set_postprocessing(self.post.bits());
-        let info = StreamInfo {
-            inner: inner.info().clone(),
+        let info_timeout = if timeout.is_zero() {
+            Duration::from_millis(500)
+        } else {
+            timeout.min(Duration::from_secs(2))
         };
+        let full = inner
+            .fullinfo(info_timeout)
+            .unwrap_or_else(|_| inner.info().clone());
+        let info = StreamInfo { inner: full };
         Ok(Inlet {
             inner,
             info,

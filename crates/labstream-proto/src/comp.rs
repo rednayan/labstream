@@ -388,6 +388,8 @@ pub struct CompState {
     has_prev: bool,
     prev: Vec<u64>,
     ema: Vec<u64>,
+    scratch_prev: Vec<u64>,
+    scratch_ema: Vec<u64>,
     writer: BitWriter,
 }
 
@@ -400,6 +402,8 @@ impl CompState {
             has_prev: false,
             prev: vec![0u64; channels],
             ema: vec![init_ema(format); channels],
+            scratch_prev: vec![0u64; channels],
+            scratch_ema: vec![init_ema(format); channels],
             writer: BitWriter::new(),
         }
     }
@@ -512,14 +516,24 @@ impl CompState {
             }
             let mut reader = BitReader::new(&buf[header_len..total]);
             let mut raw = vec![0u8; raw_payload_len];
-            decode_channels(
+            self.scratch_prev.copy_from_slice(&self.prev);
+            self.scratch_ema.copy_from_slice(&self.ema);
+            if decode_channels(
                 self.format,
                 self.channels,
-                &mut self.prev,
-                &mut self.ema,
+                &mut self.scratch_prev,
+                &mut self.scratch_ema,
                 &mut reader,
                 &mut raw,
-            )?;
+            )
+            .is_err()
+            {
+                // All `total` wire bytes were present; a short inner bitstream
+                // is payload corruption, not a split TCP read.
+                return Err(Error::BadTag(tag));
+            }
+            self.prev.copy_from_slice(&self.scratch_prev);
+            self.ema.copy_from_slice(&self.scratch_ema);
             if !self.has_prev {
                 self.ema.fill(init_ema(self.format));
                 self.has_prev = true;
@@ -569,17 +583,19 @@ fn suppress_subnormals_in_place(format: Format, raw: &mut [u8]) {
     match format {
         Format::Float32 => {
             for c in raw.chunks_exact_mut(4) {
-                let v = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                if v != 0.0 && v.abs() < f32::MIN_POSITIVE {
-                    c.copy_from_slice(&0.0f32.to_ne_bytes());
+                let mut bits = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                if bits != 0 && (bits & 0x7fff_ffff) <= 0x007f_ffff {
+                    bits &= 0x8000_0000;
+                    c.copy_from_slice(&bits.to_ne_bytes());
                 }
             }
         }
         Format::Double64 => {
             for c in raw.chunks_exact_mut(8) {
-                let v = f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                if v != 0.0 && v.abs() < f64::MIN_POSITIVE {
-                    c.copy_from_slice(&0.0f64.to_ne_bytes());
+                let mut bits = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                if bits != 0 && (bits & 0x7fff_ffff_ffff_ffff) <= 0x000f_ffff_ffff_ffff {
+                    bits &= 0x8000_0000_0000_0000;
+                    c.copy_from_slice(&bits.to_ne_bytes());
                 }
             }
         }
@@ -1474,5 +1490,42 @@ mod tests {
             }
             assert_eq!(pos, wire.len());
         }
+    }
+
+    #[test]
+    fn subnormal_suppression_preserves_negative_zero_sign_bit() {
+        let mut f32_bytes = 0x8000_0001u32.to_ne_bytes();
+        suppress_subnormals_in_place(Format::Float32, &mut f32_bytes);
+        assert_eq!(u32::from_ne_bytes(f32_bytes), 0x8000_0000u32);
+
+        let mut f64_bytes = 0x8000_0000_0000_0001u64.to_ne_bytes();
+        suppress_subnormals_in_place(Format::Double64, &mut f64_bytes);
+        assert_eq!(u64::from_ne_bytes(f64_bytes), 0x8000_0000_0000_0000u64);
+    }
+
+    #[test]
+    fn corrupt_comp_payload_returns_bad_tag_without_mutating_state() {
+        let channels = 4;
+        let codec = Codec::new(Format::Int32, channels, ByteOrder::Little);
+        let mut enc = CompState::new(Format::Int32, channels);
+        let mut dec = CompState::new(Format::Int32, channels);
+
+        let s0 = PackedSample::from_i32(1.0, &[10, 20, 30, 40]);
+        let mut w0 = Vec::new();
+        enc.encode_tcp_sample(&codec, &s0, 1.0, &mut w0).unwrap();
+        let (got0, _, _) = dec.decode_tcp_sample(&codec, &w0).unwrap();
+        assert_eq!(
+            got0.as_numeric_bytes(Format::Int32),
+            s0.as_numeric_bytes(Format::Int32)
+        );
+
+        let prev_before = dec.prev.clone();
+        let ema_before = dec.ema.clone();
+        // Complete 0xF9 header claiming 1 byte of compressed payload (too short for 4 i32 channels).
+        let corrupt = [COMP_DEDUCED_TAG, 1, 0, 0xff];
+        let err = dec.decode_tcp_sample(&codec, &corrupt).unwrap_err();
+        assert_eq!(err, Error::BadTag(COMP_DEDUCED_TAG));
+        assert_eq!(dec.prev, prev_before);
+        assert_eq!(dec.ema, ema_before);
     }
 }

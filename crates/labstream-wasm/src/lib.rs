@@ -235,6 +235,50 @@ pub unsafe extern "C" fn labstream_wasm_values_len(dec: *const WasmDecoder) -> u
     dec.as_ref().map_or(0, |d| d.values_bytes.len())
 }
 
+/// Pointer to decoded concatenated string bytes in linear memory for
+/// `Format::String` streams.
+///
+/// # Safety
+/// `dec` must be null or a valid handle.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn labstream_wasm_string_bytes_ptr(dec: *const WasmDecoder) -> *const u8 {
+    dec.as_ref()
+        .map_or(core::ptr::null(), |d| d.string_bytes.as_ptr())
+}
+
+/// Byte length of the decoded concatenated string buffer.
+///
+/// # Safety
+/// `dec` must be null or a valid handle.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn labstream_wasm_string_bytes_len(dec: *const WasmDecoder) -> usize {
+    dec.as_ref().map_or(0, |d| d.string_bytes.len())
+}
+
+/// Pointer to decoded `u32` byte offsets into the string buffer
+/// (`string_count + 1` entries).
+///
+/// # Safety
+/// `dec` must be null or a valid handle.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn labstream_wasm_string_offsets_ptr(dec: *const WasmDecoder) -> *const u32 {
+    dec.as_ref()
+        .map_or(core::ptr::null(), |d| d.string_offsets.as_ptr())
+}
+
+/// Element count of the decoded string offsets array (`string_count + 1`).
+///
+/// # Safety
+/// `dec` must be null or a valid handle.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn labstream_wasm_string_offsets_len(dec: *const WasmDecoder) -> usize {
+    dec.as_ref().map_or(0, |d| d.string_offsets.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +324,54 @@ mod tests {
         for (i, chunk) in raw.chunks_exact(4).enumerate() {
             let got = f32::from_le_bytes(chunk.try_into().unwrap());
             assert_eq!(got.to_bits(), expected_vals[i].to_bits());
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wasm_c_abi_exports_string_buffers_for_marker_frames() {
+        let codec = Codec::new(Format::String, 1, ByteOrder::Little);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&3u32.to_le_bytes());
+        frame.extend_from_slice(&2u32.to_le_bytes());
+        codec
+            .encode(
+                &Sample {
+                    timestamp: 10.5,
+                    values: vec![Value::Str(b"cue".to_vec())],
+                },
+                &mut frame,
+            )
+            .unwrap();
+        codec
+            .encode(
+                &Sample {
+                    timestamp: 11.25,
+                    values: vec![Value::Str(b"resp".to_vec())],
+                },
+                &mut frame,
+            )
+            .unwrap();
+
+        unsafe {
+            let dec = labstream_wasm_decoder_new(Format::String as u8, 1);
+            assert!(!dec.is_null());
+            assert_eq!(
+                labstream_wasm_decode_frame(dec, frame.as_ptr(), frame.len()),
+                2
+            );
+            let bytes = core::slice::from_raw_parts(
+                labstream_wasm_string_bytes_ptr(dec),
+                labstream_wasm_string_bytes_len(dec),
+            );
+            let offs = core::slice::from_raw_parts(
+                labstream_wasm_string_offsets_ptr(dec),
+                labstream_wasm_string_offsets_len(dec),
+            );
+            assert_eq!(offs, &[0, 3, 7]);
+            assert_eq!(&bytes[offs[0] as usize..offs[1] as usize], b"cue");
+            assert_eq!(&bytes[offs[1] as usize..offs[2] as usize], b"resp");
+            labstream_wasm_decoder_free(dec);
         }
     }
 }

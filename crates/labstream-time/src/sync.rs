@@ -136,6 +136,12 @@ impl StreamBuf {
         self.gaps.iter().any(|&(a, b)| t > a && t < b)
     }
 
+    fn has_explicit_gap_between(&self, a: f64, b: f64) -> bool {
+        let lo = a.min(b);
+        let hi = a.max(b);
+        self.gaps.iter().any(|&(s, e)| s < hi && e > lo)
+    }
+
     fn oldest_ts(&self) -> Option<f64> {
         self.timestamps.front().copied()
     }
@@ -211,8 +217,26 @@ impl StreamBuf {
         }
 
         let center = lo.saturating_sub(1);
-        let start = center.saturating_sub(half_width);
-        let end = (center + half_width + 2).min(n);
+        let mut start = center.saturating_sub(half_width);
+        let mut end = (center + half_width + 2).min(n);
+
+        // Stop the kernel window at implicit timestamp jumps on either side.
+        let mut k = lo.saturating_sub(1);
+        while k > start {
+            if self.timestamps[k] - self.timestamps[k - 1] > self.dt * gap_factor {
+                start = k;
+                break;
+            }
+            k -= 1;
+        }
+        let mut k = lo;
+        while k < end {
+            if k > 0 && self.timestamps[k] - self.timestamps[k - 1] > self.dt * gap_factor {
+                end = k;
+                break;
+            }
+            k += 1;
+        }
 
         // If any step inside the active kernel window is a gap, keep the window
         // strictly on the same side of the gap or report a gap if it touches
@@ -223,11 +247,8 @@ impl StreamBuf {
 
         for idx in start..end {
             let ti = self.timestamps[idx];
-            // Do not cross a gap boundary when gathering sinc taps.
-            if idx < lo && self.has_explicit_gap(0.5 * (ti + t_target)) {
-                continue;
-            }
-            if idx >= lo && self.has_explicit_gap(0.5 * (t_target + ti)) {
+            // Do not cross any explicit gap between `ti` and `t_target`.
+            if self.has_explicit_gap_between(ti, t_target) {
                 continue;
             }
             let u = (t_target - ti) / self.dt;
@@ -592,5 +613,39 @@ mod tests {
         let last = aligned.last().unwrap();
         assert_eq!(last.gap_mask, 0);
         assert!((last.values[1] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn short_explicit_gap_blocks_sinc_bleed_even_when_midpoint_is_outside_gap() {
+        let fs = 100.0f64;
+        let dt = 1.0 / fs; // 0.01 s
+        let mut buf = StreamBuf::new(StreamSpec {
+            channels: 1,
+            nominal_srate: fs,
+        });
+        // Push samples on the left (value 0.0) up to t = 1.000 and on the
+        // right (value 100.0) starting at t = 1.010, with a short explicit gap
+        // [1.001, 1.004] between them.
+        for k in 0..=10 {
+            let t = 0.90 + k as f64 * dt;
+            buf.push(t, &[0.0], 100, 1.5);
+        }
+        buf.record_gap(1.001, 1.004);
+        for k in 11..=25 {
+            let t = 0.90 + k as f64 * dt;
+            buf.push(t, &[100.0], 100, 1.5);
+        }
+
+        // Interpolate at t_target = 1.010 (first sample after the gap).
+        // For ti = 0.990, the midpoint is 1.000 which lies outside [1.001, 1.004],
+        // yet the interval [0.990, 1.010] crosses the explicit gap.
+        let mut out = [0.0f64; 1];
+        let clean = buf.interpolate(1.010, 8, 1.5, &mut out);
+        assert!(clean);
+        assert!(
+            (out[0] - 100.0).abs() < 1e-9,
+            "expected no bleed across explicit gap, got {}",
+            out[0]
+        );
     }
 }

@@ -86,8 +86,7 @@ pub fn parse_play_args(args: &[String]) -> Result<(PlayOptions, bool), String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "missing value after --linger".to_string())?;
-                let secs = parse_nonneg_f64("--linger", v)?;
-                opts.linger = Duration::from_secs_f64(secs);
+                opts.linger = crate::parse_duration_secs(v, "--linger", true)?;
             }
             "--stream" => {
                 i += 1;
@@ -107,8 +106,7 @@ pub fn parse_play_args(args: &[String]) -> Result<(PlayOptions, bool), String> {
                 if let Some(v) = other.strip_prefix("--speed=") {
                     opts.speed = parse_positive_f64("--speed", v)?;
                 } else if let Some(v) = other.strip_prefix("--linger=") {
-                    let secs = parse_nonneg_f64("--linger", v)?;
-                    opts.linger = Duration::from_secs_f64(secs);
+                    opts.linger = crate::parse_duration_secs(v, "--linger", true)?;
                 } else if let Some(v) = other.strip_prefix("--stream=") {
                     push_csv(&mut opts.streams, v);
                 } else if let Some(v) = other.strip_prefix("--name-prefix=") {
@@ -137,16 +135,6 @@ fn parse_positive_f64(flag: &str, text: &str) -> Result<f64, String> {
         .map_err(|_| format!("invalid {flag} value: {text}"))?;
     if !v.is_finite() || v <= 0.0 {
         return Err(format!("{flag} must be a positive number: {text}"));
-    }
-    Ok(v)
-}
-
-fn parse_nonneg_f64(flag: &str, text: &str) -> Result<f64, String> {
-    let v: f64 = text
-        .parse()
-        .map_err(|_| format!("invalid {flag} value: {text}"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("{flag} must be non-negative: {text}"));
     }
     Ok(v)
 }
@@ -258,6 +246,17 @@ pub fn play_xdf(file: &XdfFile, opts: &PlayOptions) -> io::Result<u64> {
         ));
     }
 
+    for s in &selected {
+        if !s.initial_clock_offset.is_finite()
+            || s.samples.iter().any(|sm| !sm.timestamp.is_finite())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-finite timestamp in XDF stream '{}'", s.info.name),
+            ));
+        }
+    }
+
     // Align all streams onto one common file timeline while preserving exact
     // per-stream intervals `t_i - t0`.
     let global_min_t = selected
@@ -268,9 +267,11 @@ pub fn play_xdf(file: &XdfFile, opts: &PlayOptions) -> io::Result<u64> {
     let mut active = Vec::with_capacity(selected.len());
     for s in &selected {
         let mut info = s.info.clone();
-        // Clear network fields and UID so the new outlet binds fresh ports and
-        // gets a unique instance identifier.
+        // Clear network fields, session, and UID so the new outlet binds fresh
+        // ports in the active session with the local hostname.
         info.uid.clear();
+        info.session_id.clear();
+        info.hostname = labstream_net::info::hostname();
         info.v4address.clear();
         info.v6address.clear();
         info.v4data_port = 0;
@@ -338,7 +339,12 @@ pub fn play_xdf(file: &XdfFile, opts: &PlayOptions) -> io::Result<u64> {
         }
 
         while let Some(item) = heap.pop() {
-            let target_wall = Duration::from_secs_f64((item.rel_t / opts.speed).max(0.0));
+            let wait_s = item.rel_t / opts.speed;
+            let target_wall = if wait_s.is_finite() && wait_s > 0.0 {
+                Duration::from_secs_f64(wait_s.min(crate::MAX_CLI_DURATION_SECS))
+            } else {
+                Duration::ZERO
+            };
             let elapsed = wall_start.elapsed();
             if target_wall > elapsed {
                 std::thread::sleep(target_wall - elapsed);
@@ -642,5 +648,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn play_rejects_non_finite_timestamps_and_huge_linger() {
+        let bad_linger = vec![
+            "--linger".to_string(),
+            "1e20".to_string(),
+            "file.xdf".to_string(),
+        ];
+        assert!(parse_play_args(&bad_linger).is_err());
+
+        let mut info = StreamInfo::new("InfPlay", "EEG", 1, Format::Float32, 100.0);
+        info.session_id = "foreign-session".to_string();
+        info.hostname = "foreign-host".to_string();
+        let xdf = XdfFile {
+            streams: vec![XdfStream {
+                stream_id: 1,
+                info,
+                initial_clock_offset: 0.0,
+                samples: vec![Sample {
+                    timestamp: f64::INFINITY,
+                    values: vec![Value::F32(1.0)],
+                }],
+            }],
+        };
+        let err = play_xdf(&xdf, &PlayOptions::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

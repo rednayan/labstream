@@ -314,7 +314,11 @@ pub fn parse(xml: &str) -> Option<Node> {
         }
         if xml[i..].starts_with("</") {
             let end = find(b, i, b">")?;
+            let close_name = xml[i + 2..end].trim();
             let done = stack.pop()?;
+            if close_name != done.name {
+                return None;
+            }
             if stack.is_empty() {
                 root = Some(done);
             } else {
@@ -643,6 +647,8 @@ mod tests {
     fn a_tag_that_never_closes_is_rejected() {
         assert!(parse("<a><b></a>").is_none());
         assert!(parse("<a>").is_none());
+        assert!(parse("<a><b></a></b>").is_none());
+        assert!(parse("<a></c>").is_none());
     }
 
     #[test]

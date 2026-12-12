@@ -235,6 +235,31 @@ fn a_marker_stream_goes_out_and_comes_back_as_text() {
     assert!(inlet.gaps().is_empty());
 }
 
+#[test]
+fn inlet_info_contains_full_desc_metadata_after_discovery() {
+    let info = StreamInfo::builder("FacadeDesc", "EEG", Format::Float32)
+        .rate(100.0)
+        .source_id("facade-desc-1")
+        .channels([
+            Channel::new("Fp1").unit("microvolts").kind("EEG"),
+            Channel::new("Fp2").unit("microvolts").kind("EEG"),
+        ])
+        .build()
+        .expect("a description");
+    let _outlet = Outlet::new(info).expect("an outlet");
+
+    let found = lsl_resolve("source_id='facade-desc-1'");
+    let inlet = Inlet::builder(&found)
+        .open(Duration::from_secs(5))
+        .expect("an inlet");
+    let channels = inlet.info().channels();
+    let labels: Vec<&str> = channels.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, vec!["Fp1", "Fp2"]);
+
+    let refreshed = inlet.full_info(Duration::from_secs(2)).expect("full_info");
+    assert_eq!(refreshed.channels().len(), 2);
+}
+
 /// Resolve one stream by predicate, or fail the test.
 fn lsl_resolve(pred: &str) -> StreamInfo {
     labstream::resolve_first(&Query::predicate(pred), Duration::from_secs(5))

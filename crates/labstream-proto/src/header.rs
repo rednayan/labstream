@@ -67,21 +67,41 @@ fn parse_leading_int(s: &str) -> Option<i64> {
 
 /// liblsl reads a real number with `std::stod`, which behaves the same way.
 fn parse_leading_f64(s: &str) -> Option<f64> {
-    let t = s.trim_start();
-    let mut end = 0;
-    for (i, c) in t.char_indices() {
-        if c.is_ascii_digit()
-            || c == '.'
-            || ((c == '-' || c == '+') && i == 0)
-            || c == 'e'
-            || c == 'E'
-        {
-            end = i + c.len_utf8();
-        } else {
-            break;
+    let b = s.trim_start().as_bytes();
+    let mut i = 0;
+    if matches!(b.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut digits = 0usize;
+    while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
+        digits += 1;
+        i += 1;
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
+            digits += 1;
+            i += 1;
         }
     }
-    t[..end].parse().ok()
+    if digits == 0 {
+        return None;
+    }
+    let mut end = i;
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let exp_start = j;
+        while matches!(b.get(j), Some(c) if c.is_ascii_digit()) {
+            j += 1;
+        }
+        if j > exp_start {
+            end = j;
+        }
+    }
+    std::str::from_utf8(&b[..end]).ok()?.parse().ok()
 }
 
 /// Split a line into a header name and a value.
@@ -376,5 +396,14 @@ mod tests {
         let mut h = Headers::default();
         h.fields.push(("value-size".into(), "4 bytes".into()));
         assert_eq!(h.get_int("value-size"), Some(4));
+    }
+
+    #[test]
+    fn signed_scientific_notation_parses_in_headers() {
+        assert!((parse_leading_f64("1e-3").unwrap() - 1e-3).abs() < 1e-12);
+        assert!((parse_leading_f64("1.5e+08").unwrap() - 1.5e8).abs() < 1e-6);
+        assert!((parse_leading_f64("-2.5E-04").unwrap() + 2.5e-4).abs() < 1e-12);
+        assert!((parse_leading_f64("100echo").unwrap() - 100.0).abs() < 1e-12);
+        assert!((parse_leading_f64("1e+abc").unwrap() - 1.0).abs() < 1e-12);
     }
 }

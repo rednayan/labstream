@@ -97,13 +97,7 @@ pub fn parse_top_args(args: &[String]) -> Result<(TopOptions, bool), String> {
 }
 
 fn parse_interval(text: &str) -> Result<Duration, String> {
-    let secs: f64 = text
-        .parse()
-        .map_err(|_| format!("invalid --interval value: {text}"))?;
-    if !secs.is_finite() || secs <= 0.0 {
-        return Err(format!("--interval must be a positive number: {text}"));
-    }
-    Ok(Duration::from_secs_f64(secs))
+    crate::parse_duration_secs(text, "--interval", false)
 }
 
 fn parse_count(text: &str) -> Result<u64, String> {

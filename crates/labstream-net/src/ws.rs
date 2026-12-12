@@ -760,33 +760,66 @@ fn parse_flat_json(input: &str) -> HashMap<String, String> {
             *idx += 1;
         }
     };
+    let parse_hex4 = |idx: &mut usize| -> Option<u16> {
+        if *idx + 4 > bytes.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&bytes[*idx..*idx + 4]).ok()?;
+        let v = u16::from_str_radix(s, 16).ok()?;
+        *idx += 4;
+        Some(v)
+    };
     let parse_str = |idx: &mut usize| -> Option<String> {
         skip_ws(idx);
         if *idx >= bytes.len() || bytes[*idx] != b'"' {
             return None;
         }
         *idx += 1;
-        let mut s = String::new();
+        let mut out = Vec::<u8>::new();
         while *idx < bytes.len() {
             let b = bytes[*idx];
             *idx += 1;
             if b == b'"' {
-                return Some(s);
+                return String::from_utf8(out).ok();
             }
             if b == b'\\' && *idx < bytes.len() {
                 let esc = bytes[*idx];
                 *idx += 1;
                 match esc {
-                    b'"' => s.push('"'),
-                    b'\\' => s.push('\\'),
-                    b'/' => s.push('/'),
-                    b'n' => s.push('\n'),
-                    b'r' => s.push('\r'),
-                    b't' => s.push('\t'),
-                    _ => s.push(esc as char),
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let first = parse_hex4(idx)?;
+                        let ch = if (0xD800..=0xDBFF).contains(&first)
+                            && *idx + 2 <= bytes.len()
+                            && bytes[*idx] == b'\\'
+                            && bytes[*idx + 1] == b'u'
+                        {
+                            *idx += 2;
+                            let low = parse_hex4(idx)?;
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let cp = 0x10000
+                                    + (((first as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                char::from_u32(cp).unwrap_or('\u{FFFD}')
+                            } else {
+                                '\u{FFFD}'
+                            }
+                        } else {
+                            char::from_u32(first as u32).unwrap_or('\u{FFFD}')
+                        };
+                        let mut enc = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
+                    }
+                    other => out.push(other),
                 }
             } else {
-                s.push(b as char);
+                out.push(b);
             }
         }
         None
@@ -1197,5 +1230,16 @@ mod tests {
         assert_eq!(m2.opcode, 0x1);
         assert_eq!(m2.payload, b"part-one-part-two");
         sender.join().unwrap();
+    }
+
+    #[test]
+    fn parse_flat_json_preserves_utf8_and_unicode_escapes() {
+        let json = "{\"a\":\"café\",\"b\":\"日本語\",\"c\":\"⚡\",\"d\":\"\\u00e9\",\"e\":\"\\uD83D\\uDE00\"}";
+        let m = parse_flat_json(json);
+        assert_eq!(m.get("a").map(String::as_str), Some("café"));
+        assert_eq!(m.get("b").map(String::as_str), Some("日本語"));
+        assert_eq!(m.get("c").map(String::as_str), Some("⚡"));
+        assert_eq!(m.get("d").map(String::as_str), Some("é"));
+        assert_eq!(m.get("e").map(String::as_str), Some("😀"));
     }
 }

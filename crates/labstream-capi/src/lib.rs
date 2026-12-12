@@ -6098,21 +6098,35 @@ mod tests {
             let m = b"x\0".as_ptr() as *const c_char;
             // Create two distinct finalized drop gaps.
             for burst in 0..2 {
+                let before = labstream_inlet_gaps(inlet, std::ptr::null_mut(), 0);
                 for k in 0..6 {
                     let ts = 100.0 + burst as f64 * 10.0 + k as f64;
                     assert_eq!(lsl_push_sample_strt(outlet, &m, ts), LSL_NO_ERROR);
                 }
-                std::thread::sleep(Duration::from_millis(60));
-                let mut out = [std::ptr::null_mut::<c_char>(); 1];
-                let _ = lsl_pull_sample_str(inlet, out.as_mut_ptr(), 1, 1.0, &mut ec);
-                if !out[0].is_null() {
-                    lsl_destroy_string(out[0]);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while labstream_inlet_gaps(inlet, std::ptr::null_mut(), 0) <= before
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                // Drain second buffered sample so next burst starts a new gap.
-                let _ = lsl_pull_sample_str(inlet, out.as_mut_ptr(), 1, 0.1, &mut ec);
-                if !out[0].is_null() {
-                    lsl_destroy_string(out[0]);
+                assert!(
+                    labstream_inlet_gaps(inlet, std::ptr::null_mut(), 0) > before,
+                    "expected burst {burst} to record an overflow gap"
+                );
+                let target_ts = 100.0 + burst as f64 * 10.0 + 5.0;
+                let mut seen_last = false;
+                for _ in 0..16 {
+                    let mut out = [std::ptr::null_mut::<c_char>(); 1];
+                    let ts = lsl_pull_sample_str(inlet, out.as_mut_ptr(), 1, 1.0, &mut ec);
+                    if !out[0].is_null() {
+                        lsl_destroy_string(out[0]);
+                    }
+                    if ts >= target_ts {
+                        seen_last = true;
+                        break;
+                    }
                 }
+                assert!(seen_last, "expected to drain last sample of burst {burst}");
             }
 
             let total = labstream_inlet_gaps(inlet, std::ptr::null_mut(), 0);

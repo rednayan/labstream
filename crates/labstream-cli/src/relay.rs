@@ -142,13 +142,7 @@ pub fn parse_relay_args(args: &[String]) -> Result<RelayArgs, String> {
             }
             "--duration" => {
                 let v = next_val(&mut i, "--duration")?;
-                let secs: f64 = v
-                    .parse()
-                    .map_err(|_| format!("invalid --duration value: {v}"))?;
-                if !secs.is_finite() || secs <= 0.0 {
-                    return Err(format!("--duration must be positive: {v}"));
-                }
-                out.duration = Some(Duration::from_secs_f64(secs));
+                out.duration = Some(crate::parse_duration_secs(&v, "--duration", false)?);
             }
             "--ws-port" => {
                 let v = next_val(&mut i, "--ws-port")?;
@@ -203,13 +197,7 @@ pub fn parse_relay_args(args: &[String]) -> Result<RelayArgs, String> {
                     }
                     out.ram_mib = Some(mb);
                 } else if let Some(v) = other.strip_prefix("--duration=") {
-                    let secs: f64 = v
-                        .parse()
-                        .map_err(|_| format!("invalid --duration value: {v}"))?;
-                    if !secs.is_finite() || secs <= 0.0 {
-                        return Err(format!("--duration must be positive: {v}"));
-                    }
-                    out.duration = Some(Duration::from_secs_f64(secs));
+                    out.duration = Some(crate::parse_duration_secs(v, "--duration", false)?);
                 } else if let Some(v) = other.strip_prefix("--ws-port=") {
                     let port: u16 = v
                         .parse()

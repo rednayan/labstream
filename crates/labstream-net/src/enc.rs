@@ -205,6 +205,11 @@ mod imp {
             })
         }
 
+        /// Borrow the underlying writer.
+        pub fn get_ref(&self) -> &W {
+            &self.inner
+        }
+
         /// Seal and send a single authenticated frame (including empty
         /// key-confirmation frames).
         pub fn write_frame(&mut self, plain: &[u8]) -> io::Result<()> {
@@ -352,6 +357,11 @@ mod imp {
                 io::ErrorKind::Unsupported,
                 "labstream was built without the encryption feature",
             ))
+        }
+
+        /// Borrow the underlying writer.
+        pub fn get_ref(&self) -> &W {
+            &self.0
         }
 
         /// Fails when compiled without `encryption`.
