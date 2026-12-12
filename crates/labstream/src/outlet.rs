@@ -46,6 +46,9 @@ impl Outlet {
     /// A device that stamps its own samples must use this call. A stamp from the
     /// device is more correct than the moment the program got the data.
     pub fn push_at<T: Scalar>(&self, sample: &[T], timestamp: f64) -> Result<(), Error> {
+        if T::FORMAT != self.info.format() {
+            return Err(Error::Invalid("sample format does not match stream format"));
+        }
         if sample.len() != self.channels {
             return Err(Error::ChannelCount {
                 want: self.channels,
@@ -71,6 +74,9 @@ impl Outlet {
     /// # Errors
     /// The call fails when the length of `data` is not a whole number of samples.
     pub fn push_chunk<T: Scalar>(&self, data: &[T], end_timestamp: f64) -> Result<(), Error> {
+        if T::FORMAT != self.info.format() {
+            return Err(Error::Invalid("sample format does not match stream format"));
+        }
         if self.channels == 0 || data.len() % self.channels != 0 {
             return Err(Error::ChannelCount {
                 want: self.channels,
@@ -127,6 +133,9 @@ impl Outlet {
 
     /// Write one text marker with a timestamp that the caller measured.
     pub fn push_text_at(&self, marker: &str, timestamp: f64) -> Result<(), Error> {
+        if self.info.format() != crate::Format::String {
+            return Err(Error::Invalid("stream format is not String"));
+        }
         if self.channels != 1 {
             return Err(Error::ChannelCount {
                 want: 1,

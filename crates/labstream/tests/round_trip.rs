@@ -113,6 +113,42 @@ fn a_wrong_sample_length_is_an_error_not_a_bad_read() {
 }
 
 #[test]
+fn a_wrong_sample_format_is_an_error_and_keeps_consumers_alive() {
+    let info = StreamInfo::builder("FacadeFmt", "EEG", Format::Float32)
+        .rate(RATE)
+        .source_id("facade-fmt-1")
+        .channel_count(2)
+        .build()
+        .expect("a description");
+    let outlet = Outlet::new(info).expect("an outlet");
+    let found = lsl_resolve("source_id='facade-fmt-1'");
+    let mut inlet = Inlet::builder(&found)
+        .open(Duration::from_secs(5))
+        .expect("an inlet");
+    assert!(outlet.wait_for_consumers(Duration::from_secs(5)));
+
+    assert!(matches!(
+        outlet.push(&[1.0f64, 2.0f64]),
+        Err(labstream::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        outlet.push_chunk(&[1i32, 2i32], 0.0),
+        Err(labstream::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        outlet.push_text("x"),
+        Err(labstream::Error::Invalid(_))
+    ));
+
+    outlet.push(&[3.5f32, 4.5f32]).expect("valid f32 push");
+    let (_, vals) = inlet
+        .pull::<f32>(Duration::from_secs(2))
+        .expect("inlet stays connected")
+        .expect("sample arrives");
+    assert_eq!(vals, vec![3.5f32, 4.5f32]);
+}
+
+#[test]
 fn a_description_that_disagrees_with_itself_does_not_build() {
     let bad = StreamInfo::builder("Bad", "EEG", Format::Float32)
         .channel_count(8)

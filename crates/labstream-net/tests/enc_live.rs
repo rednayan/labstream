@@ -191,4 +191,43 @@ fn enc_off_by_default_and_encrypts_wire_bytes_when_enabled() {
     }
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].value, "3.2 kOhm");
+
+    // 5. Blocking (`sync_mode`) outlet with enc/1 encrypts every sample on the wire.
+    drop(eeg_in);
+    drop(eeg_out);
+
+    set_runtime_policy(Some(EncryptionPolicy::required(Some(
+        "sync-psk-456".to_string(),
+    ))));
+    let mut sync_info = StreamInfo::new("EncSync", "SyncTest", 2, Format::Int32, 100.0);
+    sync_info.source_id = format!("enc-sync-{}", std::process::id());
+    let sync_out = Outlet::new_blocking(sync_info).expect("blocking outlet");
+    let mut sync_proxied = sync_out.info().clone();
+    let (sync_proxy_port, sync_captured) = start_capturing_proxy(sync_proxied.v4data_port);
+    sync_proxied.v4address = "127.0.0.1".to_string();
+    sync_proxied.v4data_port = sync_proxy_port;
+
+    let mut sync_in =
+        Inlet::open(&sync_proxied, Duration::from_secs(2)).expect("encrypted sync in");
+    assert!(sync_out.wait_for_consumers(Duration::from_secs(2)));
+    assert!(sync_in.is_encrypted());
+
+    let p0: i32 = 0x1122_3344;
+    let p1: i32 = 0x5566_7788;
+    sync_out.push(&Sample {
+        timestamp: 777.25,
+        values: vec![Value::I32(p0), Value::I32(p1)],
+    });
+    let got_sync = sync_in
+        .pull(Duration::from_secs(2))
+        .unwrap()
+        .expect("decrypted sync sample");
+    assert_eq!(got_sync.timestamp.to_bits(), 777.25f64.to_bits());
+    assert_eq!(got_sync.values, vec![Value::I32(p0), Value::I32(p1)]);
+
+    let sync_wire = sync_captured.lock().unwrap();
+    let b0 = p0.to_le_bytes();
+    let b1 = p1.to_le_bytes();
+    assert!(!sync_wire.windows(4).any(|w| w == b0));
+    assert!(!sync_wire.windows(4).any(|w| w == b1));
 }

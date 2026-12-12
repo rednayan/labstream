@@ -180,6 +180,45 @@ def _string_chunks():
     """
 
 
+@check("lost_on_disconnect")
+def _lost_on_disconnect():
+    """
+    import time, pylsl
+    from pylsl.util import LostError
+
+    for name, stype, rate, fmt, src, sample, flags in [
+        ("PyLostStr", "Markers", 0.0, pylsl.cf_string, "pyloststr_src", ["M0"], pylsl.proc_clocksync),
+        ("PyLostNum", "EEG", 100.0, pylsl.cf_float32, "pylostnum_src", [1.5], 0),
+    ]:
+        info = pylsl.StreamInfo(name, stype, 1, rate, fmt, src)
+        out = pylsl.StreamOutlet(info)
+        time.sleep(0.3)
+        found = pylsl.resolve_byprop("name", name, 1, 10)
+        assert found, f"{name} was not resolved"
+        inlet = pylsl.StreamInlet(found[0], recover=False, processing_flags=flags)
+        inlet.open_stream(5.0)
+        assert out.wait_for_consumers(5.0), f"{name} did not see consumer"
+        out.push_sample(sample)
+        vals, ts = inlet.pull_chunk(timeout=2.0, max_samples=100)
+        assert vals == [sample] and len(ts) == 1, (vals, ts)
+        del out
+        time.sleep(0.1)
+        for label, call in [
+            ("pull_chunk", lambda: inlet.pull_chunk(timeout=1.0, max_samples=100)),
+            ("pull_sample", lambda: inlet.pull_sample(timeout=1.0)),
+        ]:
+            t0 = time.monotonic()
+            try:
+                got = call()
+            except LostError:
+                dt = time.monotonic() - t0
+                assert dt < 0.5, f"{name} {label} took {dt:.3f}s"
+            else:
+                raise AssertionError(f"{name} {label} returned {got} instead of LostError")
+    print("PASS recover=False raises LostError promptly on disconnect for string and numeric")
+    """
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", required=True, help="the liblsl.so to load")

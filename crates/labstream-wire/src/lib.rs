@@ -103,6 +103,51 @@ pub enum Value {
     I64(i64),
 }
 
+impl Value {
+    /// Return string bytes as-is, or format a numeric value as decimal text.
+    pub fn to_text_bytes(&self) -> Vec<u8> {
+        match self {
+            Value::Str(b) => b.clone(),
+            Value::F32(x) => x.to_string().into_bytes(),
+            Value::F64(x) => x.to_string().into_bytes(),
+            Value::I8(x) => x.to_string().into_bytes(),
+            Value::I16(x) => x.to_string().into_bytes(),
+            Value::I32(x) => x.to_string().into_bytes(),
+            Value::I64(x) => x.to_string().into_bytes(),
+        }
+    }
+}
+
+fn parse_str_int<T: std::str::FromStr + Default>(bytes: &[u8]) -> T {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return T::default();
+    };
+    let s = text.trim_start();
+    if let Ok(v) = s.trim_end().parse::<T>() {
+        return v;
+    }
+    let b = s.as_bytes();
+    let mut end = 0;
+    if end < b.len() && (b[end] == b'+' || b[end] == b'-') {
+        end += 1;
+    }
+    let digits_start = end;
+    while end < b.len() && b[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == digits_start {
+        return T::default();
+    }
+    s[..end].parse::<T>().unwrap_or_default()
+}
+
+fn parse_str_float<T: std::str::FromStr + Default>(bytes: &[u8]) -> T {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return T::default();
+    };
+    text.trim().parse::<T>().unwrap_or_default()
+}
+
 /// One sample: a timestamp and one value per channel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -275,7 +320,7 @@ impl PackedSample {
                     .iter()
                     .map(|v| match v {
                         Value::Str(b) => b.clone(),
-                        other => format!("{other:?}").into_bytes(),
+                        other => other.to_text_bytes(),
                     })
                     .collect();
                 Self::from_strings(s.timestamp, strings)
@@ -300,6 +345,139 @@ impl PackedSample {
             }
             PackedValues::Strings(list) => list.len(),
         }
+    }
+
+    /// Channel format of this packed sample.
+    pub fn format(&self) -> Format {
+        match &self.values {
+            PackedValues::Numeric { format, .. } => *format,
+            PackedValues::Strings(_) => Format::String,
+        }
+    }
+
+    /// Write channel values into `dst` as native-endian bytes for `target`.
+    ///
+    /// Copies raw bytes when formats match, or converts each channel value
+    /// (matching `src/sample.cpp:40-73`). Returns the byte count written.
+    pub fn write_numeric_bytes(&self, target: Format, dst: &mut [u8]) -> usize {
+        if let Some(src) = self.as_numeric_bytes(target) {
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            return n;
+        }
+        let Some(width) = target.width() else {
+            return 0;
+        };
+        let mut off = 0usize;
+        for v in self.to_sample().values {
+            if off + width > dst.len() {
+                break;
+            }
+            match target {
+                Format::Float32 => {
+                    let x: f32 = match v {
+                        Value::F32(a) => a,
+                        Value::F64(a) => a as f32,
+                        Value::I32(a) => a as f32,
+                        Value::I16(a) => a as f32,
+                        Value::I8(a) => a as f32,
+                        Value::I64(a) => a as f32,
+                        Value::Str(ref b) => parse_str_float(b),
+                    };
+                    dst[off..off + 4].copy_from_slice(&x.to_ne_bytes());
+                }
+                Format::Double64 => {
+                    let x: f64 = match v {
+                        Value::F32(a) => a as f64,
+                        Value::F64(a) => a,
+                        Value::I32(a) => a as f64,
+                        Value::I16(a) => a as f64,
+                        Value::I8(a) => a as f64,
+                        Value::I64(a) => a as f64,
+                        Value::Str(ref b) => parse_str_float(b),
+                    };
+                    dst[off..off + 8].copy_from_slice(&x.to_ne_bytes());
+                }
+                Format::Int32 => {
+                    let x: i32 = match v {
+                        Value::F32(a) => a as i32,
+                        Value::F64(a) => a as i32,
+                        Value::I32(a) => a,
+                        Value::I16(a) => a as i32,
+                        Value::I8(a) => a as i32,
+                        Value::I64(a) => a as i32,
+                        Value::Str(ref b) => parse_str_int(b),
+                    };
+                    dst[off..off + 4].copy_from_slice(&x.to_ne_bytes());
+                }
+                Format::Int16 => {
+                    let x: i16 = match v {
+                        Value::F32(a) => a as i16,
+                        Value::F64(a) => a as i16,
+                        Value::I32(a) => a as i16,
+                        Value::I16(a) => a,
+                        Value::I8(a) => a as i16,
+                        Value::I64(a) => a as i16,
+                        Value::Str(ref b) => parse_str_int(b),
+                    };
+                    dst[off..off + 2].copy_from_slice(&x.to_ne_bytes());
+                }
+                Format::Int8 => {
+                    let x: i8 = match v {
+                        Value::F32(a) => a as i8,
+                        Value::F64(a) => a as i8,
+                        Value::I32(a) => a as i8,
+                        Value::I16(a) => a as i8,
+                        Value::I8(a) => a,
+                        Value::I64(a) => a as i8,
+                        Value::Str(ref b) => parse_str_int(b),
+                    };
+                    dst[off] = x as u8;
+                }
+                Format::Int64 => {
+                    let x: i64 = match v {
+                        Value::F32(a) => a as i64,
+                        Value::F64(a) => a as i64,
+                        Value::I32(a) => a as i64,
+                        Value::I16(a) => a as i64,
+                        Value::I8(a) => a as i64,
+                        Value::I64(a) => a,
+                        Value::Str(ref b) => parse_str_int(b),
+                    };
+                    dst[off..off + 8].copy_from_slice(&x.to_ne_bytes());
+                }
+                Format::String | Format::Undefined => return off,
+            }
+            off += width;
+        }
+        off
+    }
+
+    /// Convert this sample to `target`, or return `None` for `Format::Undefined`.
+    pub fn convert_to(&self, target: Format) -> Option<PackedSample> {
+        if target == Format::Undefined {
+            return None;
+        }
+        if self.format() == target {
+            return Some(self.clone());
+        }
+        if target == Format::String {
+            let strings: Vec<Vec<u8>> = self
+                .to_sample()
+                .values
+                .iter()
+                .map(Value::to_text_bytes)
+                .collect();
+            return Some(PackedSample::from_strings(self.timestamp, strings));
+        }
+        let width = target.width()?;
+        let mut buf = vec![0u8; self.channel_count() * width];
+        self.write_numeric_bytes(target, &mut buf);
+        Some(PackedSample::from_raw_bytes(
+            self.timestamp,
+            target,
+            Arc::from(buf),
+        ))
     }
 
     /// Payload size in bytes, for bounded history accounting.
@@ -1367,5 +1545,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_sample_converts_across_numeric_and_string_formats() {
+        // Numeric -> numeric.
+        let src_f64 = PackedSample::from_f64(10.0, &[1.5, -2.25]);
+        let as_f32 = src_f64.convert_to(Format::Float32).unwrap();
+        assert_eq!(as_f32.format(), Format::Float32);
+        assert_eq!(
+            as_f32.to_sample().values,
+            vec![Value::F32(1.5), Value::F32(-2.25)]
+        );
+
+        let src_i32 = PackedSample::from_i32(11.0, &[100, -5]);
+        let as_i16 = src_i32.convert_to(Format::Int16).unwrap();
+        assert_eq!(
+            as_i16.to_sample().values,
+            vec![Value::I16(100), Value::I16(-5)]
+        );
+
+        let src_i8 = PackedSample::from_i8(12.0, &[-5, 12]);
+        let mut f32_bytes = [0u8; 8];
+        assert_eq!(
+            src_i8.write_numeric_bytes(Format::Float32, &mut f32_bytes),
+            8
+        );
+        assert_eq!(
+            f32::from_ne_bytes(f32_bytes[0..4].try_into().unwrap()),
+            -5.0
+        );
+        assert_eq!(
+            f32::from_ne_bytes(f32_bytes[4..8].try_into().unwrap()),
+            12.0
+        );
+
+        // Numeric -> string.
+        let as_str = src_f64.convert_to(Format::String).unwrap();
+        assert_eq!(
+            as_str.to_sample().values,
+            vec![Value::Str(b"1.5".to_vec()), Value::Str(b"-2.25".to_vec())]
+        );
+
+        // String -> numeric (floats, ints, leading int prefix, unparseable).
+        let src_str = PackedSample::from_strings(
+            13.0,
+            vec![
+                b" -42 ".to_vec(),
+                b"3.5".to_vec(),
+                b"12.5".to_vec(),
+                b"bad".to_vec(),
+            ],
+        );
+        let str_to_f32 = src_str.convert_to(Format::Float32).unwrap();
+        assert_eq!(
+            str_to_f32.to_sample().values,
+            vec![
+                Value::F32(-42.0),
+                Value::F32(3.5),
+                Value::F32(12.5),
+                Value::F32(0.0),
+            ]
+        );
+        let str_to_i32 = src_str.convert_to(Format::Int32).unwrap();
+        assert_eq!(
+            str_to_i32.to_sample().values,
+            vec![
+                Value::I32(-42),
+                Value::I32(3),
+                Value::I32(12),
+                Value::I32(0),
+            ]
+        );
+
+        // Undefined format returns None.
+        assert!(src_f64.convert_to(Format::Undefined).is_none());
     }
 }

@@ -23,7 +23,7 @@
 
 use labstream_net::{desc, ContinuousResolver, Inlet, Outlet, StreamInfo};
 use labstream_wire::{Format, PackedSample, Sample, Value};
-use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1186,6 +1186,9 @@ unsafe fn push_packed_numeric<T>(
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
     };
+    if b.info.format == Format::Undefined {
+        return LSL_ARGUMENT_ERROR;
+    }
     let n = b.info.channel_count as usize;
     let t = if timestamp == 0.0 {
         labstream_net::clock()
@@ -1194,7 +1197,16 @@ unsafe fn push_packed_numeric<T>(
     };
     let byte_len = n * std::mem::size_of::<T>();
     let raw = std::slice::from_raw_parts(data as *const u8, byte_len);
-    b.outlet.push_numeric_raw(t, format, raw);
+    if format == b.info.format {
+        b.outlet.push_numeric_raw(t, format, raw);
+    } else {
+        let Some(conv) =
+            PackedSample::from_raw_bytes(t, format, Arc::from(raw)).convert_to(b.info.format)
+        else {
+            return LSL_ARGUMENT_ERROR;
+        };
+        b.outlet.push_packed(conv);
+    }
     LSL_NO_ERROR
 }
 
@@ -1208,6 +1220,9 @@ unsafe fn push_typed(
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
     };
+    if b.info.format == Format::Undefined {
+        return LSL_ARGUMENT_ERROR;
+    }
     let n = b.info.channel_count as usize;
     // A timestamp of zero means the current clock. SPEC.md 8.3.
     let t = if timestamp == 0.0 {
@@ -1216,10 +1231,18 @@ unsafe fn push_typed(
         timestamp
     };
     let values: Vec<Value> = (0..n).map(&build).collect();
-    b.outlet.push(&Sample {
+    let sample = Sample {
         timestamp: t,
         values,
-    });
+    };
+    if b.info.format == Format::String {
+        b.outlet.push(&sample);
+    } else {
+        let Some(conv) = PackedSample::from_sample(&sample).convert_to(b.info.format) else {
+            return LSL_ARGUMENT_ERROR;
+        };
+        b.outlet.push_packed(conv);
+    }
     LSL_NO_ERROR
 }
 
@@ -1289,7 +1312,7 @@ pub unsafe extern "C" fn lsl_push_sample_strtp(
 unsafe fn push_chunk_packed_numeric<T>(
     out: lsl_outlet,
     data: *const T,
-    count_values: u64,
+    count_values: c_ulong,
     format: Format,
     timestamp: c_double,
     _pushthrough: c_int,
@@ -1301,6 +1324,9 @@ unsafe fn push_chunk_packed_numeric<T>(
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
     };
+    if b.info.format == Format::Undefined {
+        return LSL_ARGUMENT_ERROR;
+    }
     let chans = b.info.channel_count as usize;
     if chans == 0 {
         return LSL_ARGUMENT_ERROR;
@@ -1323,16 +1349,33 @@ unsafe fn push_chunk_packed_numeric<T>(
     }
     let row_bytes = chans * std::mem::size_of::<T>();
     let raw = std::slice::from_raw_parts(data as *const u8, samples * row_bytes);
-    let block: Vec<PackedSample> = (0..samples)
-        .map(|k| {
+    let block: Vec<PackedSample> = if format == b.info.format {
+        (0..samples)
+            .map(|k| {
+                let t = if k == 0 { first } else { LSL_DEDUCED_TIMESTAMP };
+                PackedSample::from_raw_bytes(
+                    t,
+                    format,
+                    Arc::from(&raw[k * row_bytes..(k + 1) * row_bytes]),
+                )
+            })
+            .collect()
+    } else {
+        let mut converted = Vec::with_capacity(samples);
+        for k in 0..samples {
             let t = if k == 0 { first } else { LSL_DEDUCED_TIMESTAMP };
-            PackedSample::from_raw_bytes(
+            let s = PackedSample::from_raw_bytes(
                 t,
                 format,
                 Arc::from(&raw[k * row_bytes..(k + 1) * row_bytes]),
-            )
-        })
-        .collect();
+            );
+            let Some(c) = s.convert_to(b.info.format) else {
+                return LSL_ARGUMENT_ERROR;
+            };
+            converted.push(c);
+        }
+        converted
+    };
     b.outlet.push_samples_packed(block);
     LSL_NO_ERROR
 }
@@ -1340,7 +1383,7 @@ unsafe fn push_chunk_packed_numeric<T>(
 unsafe fn push_chunk_stamped_packed_numeric<T>(
     out: lsl_outlet,
     data: *const T,
-    count_values: u64,
+    count_values: c_ulong,
     format: Format,
     stamps: *const c_double,
     _pushthrough: c_int,
@@ -1352,6 +1395,9 @@ unsafe fn push_chunk_stamped_packed_numeric<T>(
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
     };
+    if b.info.format == Format::Undefined {
+        return LSL_ARGUMENT_ERROR;
+    }
     let chans = b.info.channel_count as usize;
     if chans == 0 || count_values as usize % chans != 0 {
         return LSL_ARGUMENT_ERROR;
@@ -1363,8 +1409,24 @@ unsafe fn push_chunk_stamped_packed_numeric<T>(
     let row_bytes = chans * std::mem::size_of::<T>();
     let raw = std::slice::from_raw_parts(data as *const u8, samples * row_bytes);
     let stamp_slice = std::slice::from_raw_parts(stamps, samples);
-    b.outlet
-        .push_chunk_numeric_raw(format, raw, row_bytes, stamp_slice);
+    if format == b.info.format {
+        b.outlet
+            .push_chunk_numeric_raw(format, raw, row_bytes, stamp_slice);
+    } else {
+        let mut block = Vec::with_capacity(samples);
+        for (k, &ts) in stamp_slice.iter().enumerate() {
+            let s = PackedSample::from_raw_bytes(
+                ts,
+                format,
+                Arc::from(&raw[k * row_bytes..(k + 1) * row_bytes]),
+            );
+            let Some(c) = s.convert_to(b.info.format) else {
+                return LSL_ARGUMENT_ERROR;
+            };
+            block.push(c);
+        }
+        b.outlet.push_samples_packed(block);
+    }
     LSL_NO_ERROR
 }
 
@@ -1376,7 +1438,7 @@ unsafe fn push_chunk_stamped_packed_numeric<T>(
 /// timestamp on the wire. The rest carry the deduced tag.
 unsafe fn push_chunk_typed(
     out: lsl_outlet,
-    count_values: u64,
+    count_values: c_ulong,
     build: impl Fn(usize) -> Value,
     timestamp: c_double,
     _pushthrough: c_int,
@@ -1385,6 +1447,9 @@ unsafe fn push_chunk_typed(
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
     };
+    if b.info.format == Format::Undefined {
+        return LSL_ARGUMENT_ERROR;
+    }
     let chans = b.info.channel_count as usize;
     if chans == 0 {
         return LSL_ARGUMENT_ERROR;
@@ -1415,14 +1480,25 @@ unsafe fn push_chunk_typed(
             values: (0..chans).map(|c| build(k * chans + c)).collect(),
         })
         .collect();
-    b.outlet.push_samples(block);
+    if b.info.format == Format::String {
+        b.outlet.push_samples(block);
+    } else {
+        let mut packed = Vec::with_capacity(block.len());
+        for s in &block {
+            let Some(c) = PackedSample::from_sample(s).convert_to(b.info.format) else {
+                return LSL_ARGUMENT_ERROR;
+            };
+            packed.push(c);
+        }
+        b.outlet.push_samples_packed(packed);
+    }
     LSL_NO_ERROR
 }
 
 /// Send several samples, each with its own timestamp.
 unsafe fn push_chunk_stamped(
     out: lsl_outlet,
-    count_values: u64,
+    count_values: c_ulong,
     build: impl Fn(usize) -> Value,
     stamps: *const c_double,
     _pushthrough: c_int,
@@ -1431,6 +1507,9 @@ unsafe fn push_chunk_stamped(
         Some(b) => b,
         None => return LSL_ARGUMENT_ERROR,
     };
+    if b.info.format == Format::Undefined {
+        return LSL_ARGUMENT_ERROR;
+    }
     if stamps.is_null() {
         return LSL_ARGUMENT_ERROR;
     }
@@ -1447,7 +1526,18 @@ unsafe fn push_chunk_stamped(
             values: (0..chans).map(|c| build(k * chans + c)).collect(),
         })
         .collect();
-    b.outlet.push_samples(block);
+    if b.info.format == Format::String {
+        b.outlet.push_samples(block);
+    } else {
+        let mut packed = Vec::with_capacity(block.len());
+        for s in &block {
+            let Some(c) = PackedSample::from_sample(s).convert_to(b.info.format) else {
+                return LSL_ARGUMENT_ERROR;
+            };
+            packed.push(c);
+        }
+        b.outlet.push_samples_packed(packed);
+    }
     LSL_NO_ERROR
 }
 
@@ -1462,7 +1552,7 @@ macro_rules! push_chunk_numeric {
         pub unsafe extern "C" fn $tp(
             out: lsl_outlet,
             data: *const $ty,
-            data_elements: u64,
+            data_elements: c_ulong,
             timestamp: c_double,
             pushthrough: c_int,
         ) -> i32 {
@@ -1479,7 +1569,7 @@ macro_rules! push_chunk_numeric {
         pub unsafe extern "C" fn $tnp(
             out: lsl_outlet,
             data: *const $ty,
-            data_elements: u64,
+            data_elements: c_ulong,
             stamps: *const c_double,
             pushthrough: c_int,
         ) -> i32 {
@@ -1499,7 +1589,7 @@ macro_rules! push_chunk {
         pub unsafe extern "C" fn $tp(
             out: lsl_outlet,
             data: *const $ty,
-            data_elements: u64,
+            data_elements: c_ulong,
             timestamp: c_double,
             pushthrough: c_int,
         ) -> i32 {
@@ -1520,7 +1610,7 @@ macro_rules! push_chunk {
         pub unsafe extern "C" fn $tnp(
             out: lsl_outlet,
             data: *const $ty,
-            data_elements: u64,
+            data_elements: c_ulong,
             stamps: *const c_double,
             pushthrough: c_int,
         ) -> i32 {
@@ -1984,6 +2074,14 @@ pub unsafe extern "C" fn lsl_time_correction(
     };
     match b.inlet.as_ref() {
         Some(i) => {
+            // In liblsl, `src/time_receiver.cpp:72` reports `lsl_lost_error`
+            // once the stream is lost.
+            if i.is_lost() {
+                if !ec.is_null() {
+                    *ec = LSL_LOST_ERROR;
+                }
+                return 0.0;
+            }
             let t = Duration::from_secs_f64(if timeout <= 0.0 { 5.0 } else { timeout });
             match i.wait_for_time_correction(t) {
                 Some(v) => {
@@ -1994,7 +2092,11 @@ pub unsafe extern "C" fn lsl_time_correction(
                 }
                 None => {
                     if !ec.is_null() {
-                        *ec = LSL_TIMEOUT_ERROR;
+                        *ec = if i.is_lost() {
+                            LSL_LOST_ERROR
+                        } else {
+                            LSL_TIMEOUT_ERROR
+                        };
                     }
                     0.0
                 }
@@ -2126,6 +2228,12 @@ unsafe fn pull_packed_numeric<T>(
             return 0.0;
         }
     };
+    if b.info.format == Format::Undefined {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
+        }
+        return 0.0;
+    }
     b.ensure_open(timeout);
     let i = match b.inlet.as_mut() {
         Some(i) => i,
@@ -2177,6 +2285,12 @@ unsafe fn pull_typed(
             return 0.0;
         }
     };
+    if b.info.format == Format::Undefined {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
+        }
+        return 0.0;
+    }
     // liblsl starts the reader on the first pull. `src/data_receiver.cpp:88`.
     b.ensure_open(timeout);
     let i = match b.inlet.as_mut() {
@@ -2271,9 +2385,11 @@ pub unsafe extern "C" fn lsl_pull_sample_str(
         timeout,
         ec,
         |k, v| {
-            if let Value::Str(b) = v {
-                *buffer.add(k) = out_bytes(b);
-            }
+            let ptr = match v {
+                Value::Str(b) => out_bytes(b),
+                other => out_bytes(&other.to_text_bytes()),
+            };
+            *buffer.add(k) = ptr;
         },
         cap,
     )
@@ -2284,12 +2400,12 @@ unsafe fn pull_chunk_packed_numeric<T>(
     inlet: lsl_inlet,
     data: *mut T,
     stamps: *mut c_double,
-    data_elements: u64,
-    stamp_elements: u64,
+    data_elements: c_ulong,
+    stamp_elements: c_ulong,
     format: Format,
     timeout: c_double,
     ec: *mut i32,
-) -> u64 {
+) -> c_ulong {
     if data.is_null() {
         if !ec.is_null() {
             *ec = LSL_ARGUMENT_ERROR;
@@ -2305,6 +2421,12 @@ unsafe fn pull_chunk_packed_numeric<T>(
             return 0;
         }
     };
+    if b.info.format == Format::Undefined {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
+        }
+        return 0;
+    }
     let chans = b.info.channel_count as usize;
     b.ensure_open(timeout);
     let i = match b.inlet.as_mut() {
@@ -2347,10 +2469,8 @@ unsafe fn pull_chunk_packed_numeric<T>(
     let row_bytes = chans * width;
     let dst = data as *mut u8;
     for (idx, s) in b.scratch.iter().enumerate() {
-        if let Some(bytes) = s.as_numeric_bytes(format) {
-            let copy_bytes = bytes.len().min(row_bytes);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(idx * row_bytes), copy_bytes);
-        }
+        let dst_row = std::slice::from_raw_parts_mut(dst.add(idx * row_bytes), row_bytes);
+        s.write_numeric_bytes(format, dst_row);
         if !stamps.is_null() {
             *stamps.add(idx) = s.timestamp;
         }
@@ -2358,7 +2478,7 @@ unsafe fn pull_chunk_packed_numeric<T>(
     if !ec.is_null() {
         *ec = LSL_NO_ERROR;
     }
-    (got * chans) as u64
+    (got * chans) as c_ulong
 }
 
 /// Read as many whole samples as the buffers hold.
@@ -2367,13 +2487,13 @@ unsafe fn pull_chunk_packed_numeric<T>(
 /// the channel count. liblsl returns the same number.
 unsafe fn pull_chunk_typed(
     inlet: lsl_inlet,
-    data_elements: u64,
-    stamp_elements: u64,
+    data_elements: c_ulong,
+    stamp_elements: c_ulong,
     stamps: *mut c_double,
     timeout: c_double,
     ec: *mut i32,
     mut store: impl FnMut(usize, &Value),
-) -> u64 {
+) -> c_ulong {
     let b = match (inlet as *mut InletBox).as_mut() {
         Some(b) => b,
         None => {
@@ -2383,6 +2503,12 @@ unsafe fn pull_chunk_typed(
             return 0;
         }
     };
+    if b.info.format == Format::Undefined {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
+        }
+        return 0;
+    }
     let chans = b.info.channel_count as usize;
     // liblsl starts the reader on the first pull. `src/data_receiver.cpp:88`.
     b.ensure_open(timeout);
@@ -2420,17 +2546,20 @@ unsafe fn pull_chunk_typed(
             }
             Ok(None) => break,
             Err(_) => {
+                if written > 0 {
+                    break;
+                }
                 if !ec.is_null() {
                     *ec = LSL_LOST_ERROR;
                 }
-                return (written * chans) as u64;
+                return 0;
             }
         }
     }
     if !ec.is_null() {
         *ec = LSL_NO_ERROR;
     }
-    (written * chans) as u64
+    (written * chans) as c_ulong
 }
 
 macro_rules! pull_chunk_numeric {
@@ -2445,11 +2574,11 @@ macro_rules! pull_chunk_numeric {
             inlet: lsl_inlet,
             data: *mut $ty,
             stamps: *mut c_double,
-            data_elements: u64,
-            stamp_elements: u64,
+            data_elements: c_ulong,
+            stamp_elements: c_ulong,
             timeout: c_double,
             ec: *mut i32,
-        ) -> u64 {
+        ) -> c_ulong {
             pull_chunk_packed_numeric(
                 inlet,
                 data,
@@ -2488,11 +2617,11 @@ pub unsafe extern "C" fn lsl_pull_chunk_str(
     inlet: lsl_inlet,
     data: *mut *mut c_char,
     stamps: *mut c_double,
-    data_elements: u64,
-    stamp_elements: u64,
+    data_elements: c_ulong,
+    stamp_elements: c_ulong,
     timeout: c_double,
     ec: *mut i32,
-) -> u64 {
+) -> c_ulong {
     if data.is_null() {
         if !ec.is_null() {
             *ec = LSL_ARGUMENT_ERROR;
@@ -2510,9 +2639,11 @@ pub unsafe extern "C" fn lsl_pull_chunk_str(
         timeout,
         ec,
         |k, v| {
-            if let Value::Str(b) = v {
-                *data.add(k) = out_bytes(b);
-            }
+            let ptr = match v {
+                Value::Str(b) => out_bytes(b),
+                other => out_bytes(&other.to_text_bytes()),
+            };
+            *data.add(k) = ptr;
         },
     )
 }
@@ -2533,11 +2664,11 @@ pub unsafe extern "C" fn lsl_pull_chunk_buf(
     data: *mut *mut c_char,
     lengths: *mut u32,
     stamps: *mut c_double,
-    data_elements: u64,
-    stamp_elements: u64,
+    data_elements: c_ulong,
+    stamp_elements: c_ulong,
     timeout: c_double,
     ec: *mut i32,
-) -> u64 {
+) -> c_ulong {
     if data.is_null() || lengths.is_null() {
         if !ec.is_null() {
             *ec = LSL_ARGUMENT_ERROR;
@@ -2559,10 +2690,7 @@ pub unsafe extern "C" fn lsl_pull_chunk_buf(
         timeout,
         ec,
         |k, v| {
-            let bytes = match v {
-                Value::Str(b) => b.clone(),
-                other => format!("{other:?}").into_bytes(),
-            };
+            let bytes = v.to_text_bytes();
             *data.add(k) = out_bytes(&bytes);
             *lengths.add(k) = bytes.len() as u32;
         },
@@ -2696,7 +2824,7 @@ macro_rules! forward_chunk {
         pub unsafe extern "C" fn $plain(
             out: lsl_outlet,
             data: *const $ty,
-            data_elements: u64,
+            data_elements: c_ulong,
         ) -> i32 {
             $tp(out, data, data_elements, 0.0, 1)
         }
@@ -2710,7 +2838,7 @@ macro_rules! forward_chunk {
         pub unsafe extern "C" fn $stamped(
             out: lsl_outlet,
             data: *const $ty,
-            data_elements: u64,
+            data_elements: c_ulong,
             timestamp: c_double,
         ) -> i32 {
             $tp(out, data, data_elements, timestamp, 1)
@@ -2726,7 +2854,7 @@ macro_rules! forward_chunk {
         pub unsafe extern "C" fn $each(
             out: lsl_outlet,
             data: *const $ty,
-            data_elements: u64,
+            data_elements: c_ulong,
             timestamps: *const c_double,
         ) -> i32 {
             $tnp(out, data, data_elements, timestamps, 1)
@@ -3006,7 +3134,7 @@ pub unsafe extern "C" fn lsl_push_chunk_buftp(
     out: lsl_outlet,
     data: *const *const c_char,
     lengths: *const u32,
-    data_elements: u64,
+    data_elements: c_ulong,
     timestamp: c_double,
     pushthrough: c_int,
 ) -> i32 {
@@ -3033,7 +3161,7 @@ pub unsafe extern "C" fn lsl_push_chunk_buftnp(
     out: lsl_outlet,
     data: *const *const c_char,
     lengths: *const u32,
-    data_elements: u64,
+    data_elements: c_ulong,
     timestamps: *const c_double,
     pushthrough: c_int,
 ) -> i32 {
@@ -3059,7 +3187,7 @@ pub unsafe extern "C" fn lsl_push_chunk_buf(
     out: lsl_outlet,
     data: *const *const c_char,
     lengths: *const u32,
-    data_elements: u64,
+    data_elements: c_ulong,
 ) -> i32 {
     lsl_push_chunk_buftp(out, data, lengths, data_elements, 0.0, 1)
 }
@@ -3074,7 +3202,7 @@ pub unsafe extern "C" fn lsl_push_chunk_buft(
     out: lsl_outlet,
     data: *const *const c_char,
     lengths: *const u32,
-    data_elements: u64,
+    data_elements: c_ulong,
     timestamp: c_double,
 ) -> i32 {
     lsl_push_chunk_buftp(out, data, lengths, data_elements, timestamp, 1)
@@ -3091,7 +3219,7 @@ pub unsafe extern "C" fn lsl_push_chunk_buftn(
     out: lsl_outlet,
     data: *const *const c_char,
     lengths: *const u32,
-    data_elements: u64,
+    data_elements: c_ulong,
     timestamps: *const c_double,
 ) -> i32 {
     lsl_push_chunk_buftnp(out, data, lengths, data_elements, timestamps, 1)
@@ -3134,10 +3262,7 @@ pub unsafe extern "C" fn lsl_pull_sample_buf(
         timeout,
         ec,
         |k, v| {
-            let bytes = match v {
-                Value::Str(b) => b.clone(),
-                other => format!("{other:?}").into_bytes(),
-            };
+            let bytes = v.to_text_bytes();
             // liblsl copies the bytes with no terminator and reports the
             // length beside them. One is added here as well, so a caller that
             // treats the result as a C string still reads something valid.
@@ -4605,8 +4730,8 @@ mod tests {
                 inlet,
                 data.as_mut_ptr(),
                 stamps.as_mut_ptr(),
-                data.len() as u64,
-                stamps.len() as u64,
+                data.len() as c_ulong,
+                stamps.len() as c_ulong,
                 2.0,
                 &mut ec,
             );
@@ -4634,8 +4759,8 @@ mod tests {
                 inlet,
                 data.as_mut_ptr(),
                 stamps.as_mut_ptr(),
-                data.len() as u64,
-                stamps.len() as u64,
+                data.len() as c_ulong,
+                stamps.len() as c_ulong,
                 2.0,
                 &mut ec,
             );
@@ -4655,8 +4780,8 @@ mod tests {
                 inlet,
                 data.as_mut_ptr(),
                 stamps.as_mut_ptr(),
-                data.len() as u64,
-                stamps.len() as u64,
+                data.len() as c_ulong,
+                stamps.len() as c_ulong,
                 0.0,
                 &mut ec,
             );
@@ -4719,8 +4844,8 @@ mod tests {
                 data.as_mut_ptr(),
                 lengths.as_mut_ptr(),
                 stamps.as_mut_ptr(),
-                data.len() as u64,
-                stamps.len() as u64,
+                data.len() as c_ulong,
+                stamps.len() as c_ulong,
                 2.0,
                 &mut ec,
             );
@@ -4751,8 +4876,8 @@ mod tests {
                 data.as_mut_ptr(),
                 lengths.as_mut_ptr(),
                 stamps.as_mut_ptr(),
-                data.len() as u64,
-                stamps.len() as u64,
+                data.len() as c_ulong,
+                stamps.len() as c_ulong,
                 0.0,
                 &mut ec,
             );
@@ -4839,5 +4964,427 @@ mod tests {
             lsl_destroy_outlet(outlet);
             lsl_destroy_streaminfo(info);
         }
+    }
+
+    #[test]
+    fn recover_false_returns_lost_error_on_disconnect_for_string_and_numeric() {
+        unsafe {
+            // Part 1: string stream over TCP with recover = 0.
+            let info = lsl_create_streaminfo(
+                b"CapiLostStr0\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capiloststr0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            if outlet.is_null() {
+                eprintln!("no local network; skipping");
+                lsl_destroy_streaminfo(info);
+                return;
+            }
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            let mut ec = 0;
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let m0 = b"M0\0".as_ptr() as *const c_char;
+            lsl_push_sample_str(outlet, &m0);
+            let mut sbuf = [std::ptr::null_mut::<c_char>(); 4];
+            let mut stamps = [0.0f64; 4];
+            let n0 = lsl_pull_chunk_str(
+                inlet,
+                sbuf.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                sbuf.len() as c_ulong,
+                stamps.len() as c_ulong,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n0, 1);
+            assert_eq!(cstr(sbuf[0]), "M0");
+            lsl_destroy_string(sbuf[0]);
+
+            lsl_destroy_outlet(outlet);
+            std::thread::sleep(Duration::from_millis(50));
+
+            let t0 = std::time::Instant::now();
+            let n1 = lsl_pull_chunk_str(
+                inlet,
+                sbuf.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                sbuf.len() as c_ulong,
+                stamps.len() as c_ulong,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(n1, 0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            assert!(t0.elapsed() < Duration::from_millis(500));
+
+            let t1 = std::time::Instant::now();
+            let ts = lsl_pull_sample_str(inlet, sbuf.as_mut_ptr(), 1, 2.0, &mut ec);
+            assert_eq!(ts, 0.0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            assert!(t1.elapsed() < Duration::from_millis(500));
+
+            let t2 = std::time::Instant::now();
+            let tc = lsl_time_correction(inlet, 2.0, &mut ec);
+            assert_eq!(tc, 0.0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            assert!(t2.elapsed() < Duration::from_millis(500));
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_streaminfo(info);
+
+            // Part 2: numeric stream over SHM with recover = 0.
+            let info = lsl_create_streaminfo(
+                b"CapiLostNum0\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capilostnum0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            assert!(!outlet.is_null());
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let v0 = 1.25f32;
+            lsl_push_sample_f(outlet, &v0);
+            let mut fbuf = [0.0f32; 4];
+            let n0 = lsl_pull_chunk_f(
+                inlet,
+                fbuf.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                fbuf.len() as c_ulong,
+                stamps.len() as c_ulong,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n0, 1);
+            assert_eq!(fbuf[0], 1.25);
+
+            lsl_destroy_outlet(outlet);
+            std::thread::sleep(Duration::from_millis(50));
+
+            let t0 = std::time::Instant::now();
+            let n1 = lsl_pull_chunk_f(
+                inlet,
+                fbuf.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                fbuf.len() as c_ulong,
+                stamps.len() as c_ulong,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(n1, 0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            assert!(t0.elapsed() < Duration::from_millis(500));
+
+            let t1 = std::time::Instant::now();
+            let ts = lsl_pull_sample_f(inlet, fbuf.as_mut_ptr(), 1, 2.0, &mut ec);
+            assert_eq!(ts, 0.0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            assert!(t1.elapsed() < Duration::from_millis(500));
+
+            let t2 = std::time::Instant::now();
+            let tsv = lsl_pull_sample_v(
+                inlet,
+                fbuf.as_mut_ptr() as *mut c_void,
+                std::mem::size_of::<f32>() as c_int,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(tsv, 0.0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            assert!(t2.elapsed() < Duration::from_millis(500));
+
+            let t3 = std::time::Instant::now();
+            let tc = lsl_time_correction(inlet, 2.0, &mut ec);
+            assert_eq!(tc, 0.0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            assert!(t3.elapsed() < Duration::from_millis(500));
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn pull_chunk_str_drains_buffered_samples_before_reporting_lost_error() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiLostDrain0\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capilostdrain0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            if outlet.is_null() {
+                eprintln!("no local network; skipping");
+                lsl_destroy_streaminfo(info);
+                return;
+            }
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            let mut ec = 0;
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let b1 = b"B1\0".as_ptr() as *const c_char;
+            let b2 = b"B2\0".as_ptr() as *const c_char;
+            lsl_push_sample_str(outlet, &b1);
+            lsl_push_sample_str(outlet, &b2);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while lsl_samples_available(inlet) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(lsl_samples_available(inlet), 2);
+
+            lsl_destroy_outlet(outlet);
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let mut health = std::mem::zeroed::<labstream_inlet_health>();
+            while std::time::Instant::now() < deadline {
+                labstream_inlet_health(inlet, &mut health);
+                if health.connected == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(health.connected, 0);
+
+            let mut data = [std::ptr::null_mut::<c_char>(); 4];
+            let mut stamps = [0.0f64; 4];
+            let n1 = lsl_pull_chunk_str(
+                inlet,
+                data.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                data.len() as c_ulong,
+                stamps.len() as c_ulong,
+                1.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n1, 2);
+            assert_eq!(cstr(data[0]), "B1");
+            assert_eq!(cstr(data[1]), "B2");
+            for &slot in &data {
+                if !slot.is_null() {
+                    lsl_destroy_string(slot);
+                }
+            }
+
+            let n2 = lsl_pull_chunk_str(
+                inlet,
+                data.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                data.len() as c_ulong,
+                stamps.len() as c_ulong,
+                1.0,
+                &mut ec,
+            );
+            assert_eq!(n2, 0);
+            assert_eq!(ec, LSL_LOST_ERROR);
+            for slot in &data {
+                assert!(slot.is_null());
+            }
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_cross_format_push_and_pull_convert_on_shm_and_tcp() {
+        unsafe {
+            // Test A: Float32 2-channel local SHM stream with mismatched push & pull.
+            let info = lsl_create_streaminfo(
+                b"CapiConvNum0\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                2,
+                100.0,
+                Format::Float32 as c_int,
+                b"capiconvnum0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            if outlet.is_null() {
+                eprintln!("no local network; skipping");
+                lsl_destroy_streaminfo(info);
+                return;
+            }
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            let mut ec = 0;
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(labstream_inlet_on_shm(inlet), 1);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let d_in = [1.5f64, -2.25f64];
+            assert_eq!(
+                lsl_push_sample_dtp(outlet, d_in.as_ptr(), 10.0, 1),
+                LSL_NO_ERROR
+            );
+            let i_in = [10i32, 20i32];
+            assert_eq!(
+                lsl_push_chunk_itp(outlet, i_in.as_ptr(), 2 as c_ulong, 20.0, 1),
+                LSL_NO_ERROR
+            );
+            let s_in = [
+                b"3.5\0".as_ptr() as *const c_char,
+                b"-4.5\0".as_ptr() as *const c_char,
+            ];
+            assert_eq!(
+                lsl_push_sample_strtp(outlet, s_in.as_ptr(), 30.0, 1),
+                LSL_NO_ERROR
+            );
+
+            // Sample 1: pull Float32 SHM sample as Double64.
+            let mut d_out = [0.0f64; 2];
+            let ts1 = lsl_pull_sample_d(inlet, d_out.as_mut_ptr(), 2, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(ts1, 10.0);
+            assert_eq!(d_out, [1.5, -2.25]);
+
+            // Sample 2: pull Float32 SHM sample as Int32 chunk (1 sample = 2 values).
+            let mut i_out = [0i32; 2];
+            let mut stamps = [0.0f64; 1];
+            let n2 = lsl_pull_chunk_i(
+                inlet,
+                i_out.as_mut_ptr(),
+                stamps.as_mut_ptr(),
+                2 as c_ulong,
+                1 as c_ulong,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(n2, 2);
+            assert_eq!(stamps[0], 20.0);
+            assert_eq!(i_out, [10, 20]);
+
+            // Sample 3: pull Float32 SHM sample as strings (must not be NULL or Debug text).
+            let mut s_out = [std::ptr::null_mut::<c_char>(); 2];
+            let ts3 = lsl_pull_sample_str(inlet, s_out.as_mut_ptr(), 2, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(ts3, 30.0);
+            assert!(!s_out[0].is_null() && !s_out[1].is_null());
+            assert_eq!(cstr(s_out[0]), "3.5");
+            assert_eq!(cstr(s_out[1]), "-4.5");
+            lsl_destroy_string(s_out[0]);
+            lsl_destroy_string(s_out[1]);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+
+            // Test B: String 1-channel TCP stream with numeric pushes and numeric pull.
+            let info = lsl_create_streaminfo(
+                b"CapiConvStr0\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capiconvstr0\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            assert!(!outlet.is_null());
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            lsl_open_stream(inlet, 5.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 5.0), 1);
+
+            let v_i = 42i32;
+            assert_eq!(lsl_push_sample_itp(outlet, &v_i, 40.0, 1), LSL_NO_ERROR);
+            let v_f = 1.5f32;
+            assert_eq!(lsl_push_sample_ftp(outlet, &v_f, 50.0, 1), LSL_NO_ERROR);
+
+            let mut s1 = [std::ptr::null_mut::<c_char>(); 1];
+            let ts_s1 = lsl_pull_sample_str(inlet, s1.as_mut_ptr(), 1, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(ts_s1, 40.0);
+            assert_eq!(cstr(s1[0]), "42");
+            lsl_destroy_string(s1[0]);
+
+            let mut d2 = 0.0f64;
+            let ts_d2 = lsl_pull_sample_d(inlet, &mut d2, 1, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(ts_d2, 50.0);
+            assert_eq!(d2, 1.5);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+
+            // Test C: Undefined format returns LSL_ARGUMENT_ERROR on push.
+            let info = lsl_create_streaminfo(
+                b"CapiConvUndef\0".as_ptr() as *const c_char,
+                b"Test\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::Undefined as c_int,
+                b"capiconvundef\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            assert!(!outlet.is_null());
+            let f = 1.0f32;
+            assert_eq!(lsl_push_sample_f(outlet, &f), LSL_ARGUMENT_ERROR);
+            let sp = b"hi\0".as_ptr() as *const c_char;
+            assert_eq!(lsl_push_sample_str(outlet, &sp), LSL_ARGUMENT_ERROR);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_chunk_abi_uses_c_ulong() {
+        let _: unsafe extern "C" fn(
+            lsl_inlet,
+            *mut f32,
+            *mut c_double,
+            c_ulong,
+            c_ulong,
+            c_double,
+            *mut i32,
+        ) -> c_ulong = lsl_pull_chunk_f;
+        let _: unsafe extern "C" fn(lsl_outlet, *const f32, c_ulong, c_double, c_int) -> i32 =
+            lsl_push_chunk_ftp;
+        let _: unsafe extern "C" fn(
+            lsl_inlet,
+            *mut *mut c_char,
+            *mut u32,
+            *mut c_double,
+            c_ulong,
+            c_ulong,
+            c_double,
+            *mut i32,
+        ) -> c_ulong = lsl_pull_chunk_buf;
+        let _: unsafe extern "C" fn(
+            lsl_outlet,
+            *const *const c_char,
+            *const u32,
+            c_ulong,
+            c_double,
+            c_int,
+        ) -> i32 = lsl_push_chunk_buftp;
     }
 }

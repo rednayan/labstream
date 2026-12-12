@@ -737,6 +737,10 @@ fn watchdog_threshold() -> Duration {
     Duration::from_secs_f64(config::get().watchdog_time_threshold)
 }
 
+fn lost_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionReset, "stream lost")
+}
+
 impl Inlet {
     /// Open a feed to a resolved stream. SPEC.md 4 and 6.
     ///
@@ -847,6 +851,9 @@ impl Inlet {
 
         let tcp_shutdown = stream.try_clone().ok();
         let on_shm_init = shm.is_some();
+        // In liblsl, `src/inlet_connection.cpp:38-44` disables recovery when
+        // the stream has no source identifier.
+        let recover = recover && info.is_recoverable();
         let conn = Arc::new(ConnState {
             recover,
             recoveries: AtomicU64::new(0),
@@ -1130,6 +1137,15 @@ impl Inlet {
         dst: &mut [u8],
         timeout: Duration,
     ) -> std::io::Result<Option<f64>> {
+        if self.info.format != format {
+            return match self.pull_packed(timeout)? {
+                Some(s) => {
+                    s.write_numeric_bytes(format, dst);
+                    Ok(Some(s.timestamp))
+                }
+                None => Ok(None),
+            };
+        }
         // Ultra-fast path: already-ready sample in SHM avoids `Instant::now()`
         // and `Arc::clone()` completely.
         self.sync_shm();
@@ -1158,13 +1174,20 @@ impl Inlet {
                         let ts = self.apply_shm_meta(meta);
                         return Ok(Some(ts));
                     }
-                    if reader.is_closed()
-                        && self.conn.recover
-                        && !self.reader_done.load(Ordering::Acquire)
-                        && deadline.is_some_and(|d| Instant::now() < d)
-                    {
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
+                    if reader.is_closed() {
+                        if self.conn.recover
+                            && !self.reader_done.load(Ordering::Acquire)
+                            && deadline.is_some_and(|d| Instant::now() < d)
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        if !self.conn.recover || self.reader_done.load(Ordering::Acquire) {
+                            return Err(lost_error());
+                        }
+                    }
+                    if self.reader_done.load(Ordering::Acquire) {
+                        return Err(lost_error());
                     }
                     return Ok(None);
                 }
@@ -1175,10 +1198,7 @@ impl Inlet {
             };
             return match self.pull_packed_queue(wait)? {
                 Some(s) => {
-                    if let Some(bytes) = s.as_numeric_bytes(format) {
-                        let n = bytes.len().min(dst.len());
-                        dst[..n].copy_from_slice(&bytes[..n]);
-                    }
+                    s.write_numeric_bytes(format, dst);
                     Ok(Some(s.timestamp))
                 }
                 None => Ok(None),
@@ -1204,13 +1224,20 @@ impl Inlet {
                     sample.timestamp = self.apply_shm_meta(meta);
                     return Ok(Some(sample));
                 }
-                if reader.is_closed()
-                    && self.conn.recover
-                    && !self.reader_done.load(Ordering::Acquire)
-                    && deadline.is_some_and(|d| Instant::now() < d)
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+                if reader.is_closed() {
+                    if self.conn.recover
+                        && !self.reader_done.load(Ordering::Acquire)
+                        && deadline.is_some_and(|d| Instant::now() < d)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    if !self.conn.recover || self.reader_done.load(Ordering::Acquire) {
+                        return Err(lost_error());
+                    }
+                }
+                if self.reader_done.load(Ordering::Acquire) {
+                    return Err(lost_error());
                 }
                 return Ok(None);
             }
@@ -1235,7 +1262,13 @@ impl Inlet {
                 s.timestamp = self.post.process(s.timestamp, &mut self.source);
                 Ok(Some(s))
             }
-            None => Ok(None),
+            None => {
+                if self.reader_done.load(Ordering::Acquire) {
+                    Err(lost_error())
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -1279,6 +1312,9 @@ impl Inlet {
         max: usize,
         timeout: Duration,
     ) -> std::io::Result<usize> {
+        if max == 0 {
+            return Ok(0);
+        }
         let deadline = if timeout.is_zero() {
             None
         } else {
@@ -1303,13 +1339,20 @@ impl Inlet {
                     return Ok(got);
                 }
                 self.shm_meta_scratch = metas;
-                if reader.is_closed()
-                    && self.conn.recover
-                    && !self.reader_done.load(Ordering::Acquire)
-                    && deadline.is_some_and(|d| Instant::now() < d)
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+                if reader.is_closed() {
+                    if self.conn.recover
+                        && !self.reader_done.load(Ordering::Acquire)
+                        && deadline.is_some_and(|d| Instant::now() < d)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    if !self.conn.recover || self.reader_done.load(Ordering::Acquire) {
+                        return Err(lost_error());
+                    }
+                }
+                if self.reader_done.load(Ordering::Acquire) {
+                    return Err(lost_error());
                 }
                 return Ok(0);
             }
@@ -1345,6 +1388,9 @@ impl Inlet {
                     }
                     s.timestamp = self.post.process(s.timestamp, &mut self.source);
                 }
+            }
+            if got == 0 && self.reader_done.load(Ordering::Acquire) {
+                return Err(lost_error());
             }
             return Ok(got);
         }
@@ -1649,6 +1695,21 @@ impl Inlet {
     /// True once the connection ended and every sample has been pulled.
     pub fn is_finished(&self) -> bool {
         self.reader_done.load(Ordering::SeqCst) && self.samples_available() == 0
+    }
+
+    /// True once the connection ends permanently.
+    pub fn is_lost(&self) -> bool {
+        if self.reader_done.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.conn.recover {
+            if let Some(r) = self.conn.shm.lock().unwrap().as_ref() {
+                if r.is_closed() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Snapshot the health of this inlet in one call. `docs/health.md`.
@@ -1957,18 +2018,23 @@ fn read_and_recover(
                     None
                 }
                 Err(ref e) if read_timed_out(e) => {
-                    // A source that stopped without closing looks exactly like a
-                    // quiet one. The watchdog is what tells them apart. On UDP,
-                    // no byte arrives on TCP, and the datagrams are the data.
-                    let threshold = watchdog_threshold();
-                    let on_udp = dg.as_ref().is_some_and(|d| d.heard_within(threshold));
-                    if on_udp {
-                        last_data = Instant::now();
-                    }
-                    if last_data.elapsed() > threshold {
-                        Some(Ending::Quiet)
-                    } else {
+                    // Without recovery, a quiet stream must stay open until the
+                    // socket closes. In liblsl, `src/inlet_connection.cpp:80`
+                    // starts the watchdog thread only when `recovery_enabled_`
+                    // is true.
+                    if !conn.recover {
                         None
+                    } else {
+                        let threshold = watchdog_threshold();
+                        let on_udp = dg.as_ref().is_some_and(|d| d.heard_within(threshold));
+                        if on_udp {
+                            last_data = Instant::now();
+                        }
+                        if last_data.elapsed() > threshold {
+                            Some(Ending::Quiet)
+                        } else {
+                            None
+                        }
                     }
                 }
                 Err(_) => Some(Ending::Closed),

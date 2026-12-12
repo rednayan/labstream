@@ -37,6 +37,27 @@ struct Shared {
     epoch: u64,
 }
 
+enum SyncWriter {
+    Plain(TcpStream),
+    Encrypted(Box<crate::enc::EncWriter<TcpStream>>),
+}
+
+impl SyncWriter {
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            SyncWriter::Plain(s) => s.write_all(buf),
+            SyncWriter::Encrypted(e) => e.write_all(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            SyncWriter::Plain(s) => s.flush(),
+            SyncWriter::Encrypted(e) => e.flush(),
+        }
+    }
+}
+
 /// One consumer of a blocking outlet.
 ///
 /// A blocking outlet holds the socket rather than a queue. Each consumer keeps
@@ -44,7 +65,7 @@ struct Shared {
 struct SyncConsumer {
     id: u64,
     peer: String,
-    stream: TcpStream,
+    writer: SyncWriter,
     codec: Codec,
     /// The record state, when the consumer agreed to `seq/1`.
     numbering: Option<Numbering>,
@@ -342,6 +363,12 @@ impl Outlet {
     /// Send one [`PackedSample`] to every connected consumer without copying
     /// its channel payload across consumer queues or the `resume` history.
     pub fn push_packed(&self, mut s: PackedSample) {
+        if s.format() != self.info.format {
+            let Some(conv) = s.convert_to(self.info.format) else {
+                return;
+            };
+            s = conv;
+        }
         // Two rules decide the timestamp, and both belong here.
         //
         // A configuration can order every timestamp to be the current clock
@@ -367,6 +394,11 @@ impl Outlet {
     /// When only `shm/1` consumers are attached and `resume` history is off,
     /// this avoids heap allocation completely.
     pub fn push_numeric_raw(&self, timestamp: f64, format: labstream_wire::Format, bytes: &[u8]) {
+        if format != self.info.format {
+            let s = PackedSample::from_raw_bytes(timestamp, format, Arc::from(bytes));
+            self.push_packed(s);
+            return;
+        }
         let ts = self.stamp(timestamp);
         if self.shared.sync_mode {
             let s = PackedSample::from_raw_bytes(ts, format, Arc::from(bytes));
@@ -387,6 +419,20 @@ impl Outlet {
         timestamps: &[f64],
     ) {
         if timestamps.is_empty() || row_bytes == 0 {
+            return;
+        }
+        if format != self.info.format {
+            let block: Vec<PackedSample> = (0..timestamps.len())
+                .filter_map(|k| {
+                    PackedSample::from_raw_bytes(
+                        timestamps[k],
+                        format,
+                        Arc::from(&raw[k * row_bytes..(k + 1) * row_bytes]),
+                    )
+                    .convert_to(self.info.format)
+                })
+                .collect();
+            self.push_samples_packed(block);
             return;
         }
         let stamped: Vec<f64> = timestamps.iter().map(|&t| self.stamp(t)).collect();
@@ -433,7 +479,7 @@ fn write_blocking_many_packed(shared: &Shared, samples: &[PackedSample]) {
                 return false;
             }
         }
-        c.stream.write_all(&out).is_ok() && c.stream.flush().is_ok()
+        c.writer.write_all(&out).is_ok() && c.writer.flush().is_ok()
     });
 }
 
@@ -1014,6 +1060,16 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
         if trace {
             eprintln!("TRACE handing the socket to the blocking writer");
         }
+        let mut writer = if let Some(key) = enc_key {
+            let mut enc = crate::enc::EncWriter::new(stream, &key)?;
+            // Send an empty authenticated frame at once so mismatched PSKs fail
+            // at connect time even on a quiet stream.
+            enc.write_frame(&[])?;
+            enc.flush()?;
+            SyncWriter::Encrypted(Box::new(enc))
+        } else {
+            SyncWriter::Plain(stream)
+        };
         let mut set = shared.sync.lock().unwrap();
         // A numbered consumer gets its first record at once, under the lock
         // that numbers the writes. `docs/extensions.md`.
@@ -1021,8 +1077,8 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
             let mut n = Numbering::new();
             let mut record = Vec::new();
             n.start(set.next, &mut record);
-            stream.write_all(&record)?;
-            stream.flush()?;
+            writer.write_all(&record)?;
+            writer.flush()?;
             Some(n)
         } else {
             None
@@ -1032,7 +1088,7 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
         set.list.push(SyncConsumer {
             id,
             peer: peer_label,
-            stream,
+            writer,
             codec,
             numbering,
         });
@@ -1679,6 +1735,15 @@ impl Outlet {
     pub fn push_samples_packed(&self, mut samples: Vec<PackedSample>) {
         if samples.is_empty() {
             return;
+        }
+        if samples.iter().any(|s| s.format() != self.info.format) {
+            samples = samples
+                .into_iter()
+                .filter_map(|s| s.convert_to(self.info.format))
+                .collect();
+            if samples.is_empty() {
+                return;
+            }
         }
         for s in &mut samples {
             s.timestamp = self.stamp(s.timestamp);
