@@ -488,6 +488,11 @@ impl PostProcessor {
         self.halftime = halftime;
     }
 
+    /// Return the configured half-time of the jitter filter, in seconds.
+    pub fn halftime(&self) -> f64 {
+        self.halftime
+    }
+
     /// Set the calibrated device delay (in seconds) subtracted when
     /// [`flags::DEVICE_DELAY`] is enabled (`docs/roadmap.md`, step 15).
     pub fn set_device_delay(&mut self, delay_s: f64) {

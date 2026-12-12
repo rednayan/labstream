@@ -312,6 +312,17 @@ struct InletBox {
 }
 
 impl InletBox {
+    /// Active channel count, accounting for negotiated `select/1` projection.
+    fn effective_channel_count(&self) -> usize {
+        if let Some(i) = self.inlet.as_ref() {
+            i.info().channel_count as usize
+        } else if let Some(sel) = &self.selection {
+            sel.output_channels(self.info.channel_count as usize)
+        } else {
+            self.info.channel_count as usize
+        }
+    }
+
     /// Open the stream if it is not open yet.
     ///
     /// liblsl starts the reader on the first pull, so `lsl_open_stream` is not
@@ -349,6 +360,7 @@ impl InletBox {
         };
         match opened {
             Ok(mut i) => {
+                i.set_smoothing_halftime(self.halftime);
                 if self.postproc != 0 {
                     i.set_postprocessing(self.postproc);
                 }
@@ -1157,27 +1169,32 @@ pub unsafe extern "C" fn lsl_create_outlet(
 #[no_mangle]
 pub unsafe extern "C" fn lsl_create_outlet_ex(
     info: lsl_streaminfo,
-    _chunk_size: c_int,
-    _max_buffered: c_int,
+    chunk_size: c_int,
+    max_buffered: c_int,
     flags: c_int,
 ) -> lsl_outlet {
     let b = match (info as *mut InfoBox).as_mut() {
         Some(b) => b,
         None => return std::ptr::null_mut(),
     };
+    const BUFSIZE_SAMPLES: c_int = 1;
+    const BUFSIZE_THOUSANDTHS: c_int = 2;
+    const SYNC_BLOCKING: c_int = 4;
+    if (flags & BUFSIZE_SAMPLES) != 0 && (flags & BUFSIZE_THOUSANDTHS) != 0 {
+        return std::ptr::null_mut();
+    }
     // liblsl builds the answer for `LSL:fullinfo` once, when the server starts
     // (`src/tcp_server.cpp:378`). A change to the tree after this call never
     // reaches a consumer, on either implementation.
     b.sync();
-    // `transp_sync_blocking` writes each sample before the push returns.
-    // `include/lsl/common.h:172`.
-    const SYNC_BLOCKING: c_int = 4;
-    let built = if flags & SYNC_BLOCKING != 0 {
-        Outlet::new_blocking(b.info.clone())
-    } else {
-        Outlet::new(b.info.clone())
+    let max_buffered_samples = b.info.buffer_samples(max_buffered, flags as u32) as usize;
+    let opts = labstream_net::OutletOptions {
+        chunk_size: chunk_size.max(0) as usize,
+        max_buffered_samples,
+        sync_mode: (flags & SYNC_BLOCKING) != 0,
+        history_limits: None,
     };
-    match built {
+    match Outlet::new_with_options(b.info.clone(), opts) {
         Ok(outlet) => {
             let published = outlet.info().clone();
             Box::into_raw(Box::new(OutletBox {
@@ -1917,6 +1934,9 @@ pub unsafe extern "C" fn lsl_create_inlet_ex(
         Some(b) => b,
         None => return std::ptr::null_mut(),
     };
+    if (flags & 1) != 0 && (flags & 2) != 0 {
+        return std::ptr::null_mut();
+    }
     let buffer_samples = b.info.buffer_samples(max_buflen, flags as u32);
     Box::into_raw(Box::new(InletBox {
         inlet: None,
@@ -1926,7 +1946,7 @@ pub unsafe extern "C" fn lsl_create_inlet_ex(
         selection: None,
         postproc: 0,
         device_delay: None,
-        halftime: 90.0,
+        halftime: labstream_net::config::get().smoothing_halftime,
         scratch: Vec::new(),
     })) as lsl_inlet
 }
@@ -1986,7 +2006,7 @@ pub unsafe extern "C" fn labstream_create_inlet_selected(
         selection,
         postproc: 0,
         device_delay: None,
-        halftime: 90.0,
+        halftime: labstream_net::config::get().smoothing_halftime,
         scratch: Vec::new(),
     })) as lsl_inlet
 }
@@ -2211,7 +2231,7 @@ pub unsafe extern "C" fn lsl_was_clock_reset(inlet: lsl_inlet) -> i32 {
         Some(b) => b
             .inlet
             .as_ref()
-            .map(|i| (i.recoveries() > 0) as i32)
+            .map(|i| i.was_clock_reset() as i32)
             .unwrap_or(0),
         None => 0,
     }
@@ -2303,7 +2323,7 @@ unsafe fn pull_packed_numeric<T>(
     timeout: c_double,
     ec: *mut i32,
 ) -> c_double {
-    if buffer.is_null() {
+    if buffer.is_null() || buffer_elements < 0 {
         if !ec.is_null() {
             *ec = LSL_ARGUMENT_ERROR;
         }
@@ -2330,6 +2350,14 @@ unsafe fn pull_packed_numeric<T>(
         }
         return 0.0;
     }
+    let chans = b.effective_channel_count();
+    let cap = buffer_elements as usize;
+    if cap < chans {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
+        }
+        return 0.0;
+    }
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -2339,7 +2367,6 @@ unsafe fn pull_packed_numeric<T>(
             return 0.0;
         }
     };
-    let cap = buffer_elements.max(0) as usize;
     let width = std::mem::size_of::<T>();
     let dst = std::slice::from_raw_parts_mut(buffer as *mut u8, cap * width);
     match i.pull_numeric_into(format, dst, safe_timeout(timeout)) {
@@ -2390,6 +2417,13 @@ unsafe fn pull_typed(
     if let Err(code) = b.ensure_open(timeout, true) {
         if !ec.is_null() {
             *ec = code;
+        }
+        return 0.0;
+    }
+    let chans = b.effective_channel_count();
+    if capacity < chans {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
         }
         return 0.0;
     }
@@ -2468,13 +2502,13 @@ pub unsafe extern "C" fn lsl_pull_sample_str(
     timeout: c_double,
     ec: *mut i32,
 ) -> c_double {
-    if buffer.is_null() {
+    if buffer.is_null() || buffer_elements < 0 {
         if !ec.is_null() {
             *ec = LSL_ARGUMENT_ERROR;
         }
         return 0.0;
     }
-    let cap = buffer_elements.max(0) as usize;
+    let cap = buffer_elements as usize;
     // Clear every slot first. In liblsl, `src/lsl_inlet_c.cpp:131-140`
     // overwrites every channel slot.
     for k in 0..cap {
@@ -2527,13 +2561,13 @@ unsafe fn pull_chunk_packed_numeric<T>(
         }
         return 0;
     }
-    let chans = b.info.channel_count as usize;
     if let Err(code) = b.ensure_open(timeout, true) {
         if !ec.is_null() {
             *ec = code;
         }
         return 0;
     }
+    let chans = b.effective_channel_count();
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -2614,7 +2648,6 @@ unsafe fn pull_chunk_typed(
         }
         return 0;
     }
-    let chans = b.info.channel_count as usize;
     // liblsl starts the reader on the first pull. `src/data_receiver.cpp:88`.
     if let Err(code) = b.ensure_open(timeout, true) {
         if !ec.is_null() {
@@ -2622,6 +2655,7 @@ unsafe fn pull_chunk_typed(
         }
         return 0;
     }
+    let chans = b.effective_channel_count();
     let i = match b.inlet.as_mut() {
         Some(i) => i,
         None => {
@@ -3129,8 +3163,7 @@ pub unsafe extern "C" fn lsl_pull_sample_v(
             return 0.0;
         }
     };
-    let need = width * b.info.channel_count as usize;
-    if buffer.is_null() || buffer_bytes < 0 || (buffer_bytes as usize) < need {
+    if buffer.is_null() || buffer_bytes < 0 {
         if !ec.is_null() {
             *ec = LSL_ARGUMENT_ERROR;
         }
@@ -3139,6 +3172,13 @@ pub unsafe extern "C" fn lsl_pull_sample_v(
     if let Err(code) = b.ensure_open(timeout, true) {
         if !ec.is_null() {
             *ec = code;
+        }
+        return 0.0;
+    }
+    let need = width * b.effective_channel_count();
+    if (buffer_bytes as usize) < need {
+        if !ec.is_null() {
+            *ec = LSL_ARGUMENT_ERROR;
         }
         return 0.0;
     }
@@ -3363,13 +3403,13 @@ pub unsafe extern "C" fn lsl_pull_sample_buf(
     timeout: c_double,
     ec: *mut i32,
 ) -> c_double {
-    if buffer.is_null() || buffer_lengths.is_null() {
+    if buffer.is_null() || buffer_lengths.is_null() || buffer_elements < 0 {
         if !ec.is_null() {
             *ec = LSL_ARGUMENT_ERROR;
         }
         return 0.0;
     }
-    let room = buffer_elements.max(0) as usize;
+    let room = buffer_elements as usize;
     // Clear every slot first. In liblsl, `src/lsl_inlet_c.cpp:157-166`
     // overwrites every channel slot.
     for k in 0..room {
@@ -3439,8 +3479,11 @@ pub unsafe extern "C" fn lsl_stream_info_matches_query(
     info: lsl_streaminfo,
     query: *const c_char,
 ) -> i32 {
-    match (info as *mut InfoBox).as_ref() {
-        Some(b) => b.info.matches(&cstr(query)) as i32,
+    match (info as *mut InfoBox).as_mut() {
+        Some(b) => {
+            b.sync();
+            b.info.matches(&cstr(query)) as i32
+        }
         None => 0,
     }
 }
@@ -3475,6 +3518,9 @@ pub unsafe extern "C" fn lsl_smoothing_halftime(inlet: lsl_inlet, value: f32) ->
     match (inlet as *mut InletBox).as_mut() {
         Some(b) => {
             b.halftime = value;
+            if let Some(i) = b.inlet.as_mut() {
+                i.set_smoothing_halftime(value);
+            }
             LSL_NO_ERROR
         }
         None => LSL_ARGUMENT_ERROR,
@@ -3706,7 +3752,7 @@ pub unsafe extern "C" fn labstream_inlet_take_gaps(
     let Some(i) = b.inlet.as_ref() else {
         return 0;
     };
-    let gaps = i.take_gaps();
+    let gaps = i.take_gaps_up_to(max_gaps as usize);
     let n = gaps.len().min(max_gaps as usize);
     for (k, g) in gaps.into_iter().take(n).enumerate() {
         *out.add(k) = gap_to_c(g);
@@ -5840,6 +5886,299 @@ mod tests {
             lsl_open_stream(inlet, 2.0, &mut ec);
             assert_eq!(ec, LSL_NO_ERROR);
             assert!((labstream_inlet_device_delay(inlet) - 0.042).abs() < 1e-9);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_selected_inlet_pull_chunk_and_pull_v_use_selected_channel_count() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiSelPull\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                4,
+                100.0,
+                Format::Float32 as c_int,
+                b"capiselpull\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            let sel = [1u32, 3u32];
+            let inlet = labstream_create_inlet_selected(full, 360, 0, 0, sel.as_ptr(), 2, 1);
+            assert!(!inlet.is_null());
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 2.0), 1);
+
+            let s1 = [10.0f32, 20.0, 30.0, 40.0];
+            let s2 = [50.0f32, 60.0, 70.0, 80.0];
+            assert_eq!(lsl_push_sample_f(outlet, s1.as_ptr()), LSL_NO_ERROR);
+            assert_eq!(lsl_push_sample_f(outlet, s2.as_ptr()), LSL_NO_ERROR);
+
+            // lsl_pull_sample_v accepts 2 * 4 = 8 bytes (not 4 * 4 = 16).
+            let mut vbuf = [0.0f32; 2];
+            let ts = lsl_pull_sample_v(inlet, vbuf.as_mut_ptr() as *mut c_void, 8, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert!(ts > 0.0);
+            assert_eq!(vbuf, [20.0, 40.0]);
+
+            // lsl_pull_chunk_f accepts 2-element buffer for 1 selected sample.
+            let mut cbuf = [0.0f32; 2];
+            let mut cstamp = [0.0f64; 1];
+            let got = lsl_pull_chunk_f(
+                inlet,
+                cbuf.as_mut_ptr(),
+                cstamp.as_mut_ptr(),
+                2,
+                1,
+                2.0,
+                &mut ec,
+            );
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(got, 2);
+            assert_eq!(cbuf, [60.0, 80.0]);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_was_clock_reset_and_smoothing_halftime_work() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiClockResetHt\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capiclockresetht\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 1);
+            assert_eq!(lsl_smoothing_halftime(inlet, 12.5), LSL_NO_ERROR);
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_was_clock_reset(inlet), 0);
+            let bx = &*(inlet as *const InletBox);
+            assert!((bx.inlet.as_ref().unwrap().smoothing_halftime() - 12.5).abs() < 1e-6);
+
+            assert_eq!(lsl_smoothing_halftime(inlet, 45.0), LSL_NO_ERROR);
+            assert!((bx.inlet.as_ref().unwrap().smoothing_halftime() - 45.0).abs() < 1e-6);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_stream_info_matches_query_sees_desc_edits() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiDescMatch\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                1,
+                100.0,
+                Format::Float32 as c_int,
+                b"capidescmatch\0".as_ptr() as *const c_char,
+            );
+            let desc = lsl_get_desc(info);
+            lsl_append_child_value(
+                desc,
+                b"manufacturer\0".as_ptr() as *const c_char,
+                b"Phasic\0".as_ptr() as *const c_char,
+            );
+            assert_eq!(
+                lsl_stream_info_matches_query(
+                    info,
+                    b"desc/manufacturer='Phasic'\0".as_ptr() as *const c_char,
+                ),
+                1
+            );
+            assert_eq!(
+                lsl_stream_info_matches_query(
+                    info,
+                    b"desc/manufacturer='Other'\0".as_ptr() as *const c_char,
+                ),
+                0
+            );
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_pull_sample_rejects_buffer_smaller_than_channel_count() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiShortBuf\0".as_ptr() as *const c_char,
+                b"EEG\0".as_ptr() as *const c_char,
+                3,
+                100.0,
+                Format::Float32 as c_int,
+                b"capishortbuf\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet(full, 360, 0, 0);
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+
+            let mut fbuf = [0.0f32; 2];
+            assert_eq!(
+                lsl_pull_sample_f(inlet, fbuf.as_mut_ptr(), 2, 0.1, &mut ec),
+                0.0
+            );
+            assert_eq!(ec, LSL_ARGUMENT_ERROR);
+            assert_eq!(
+                lsl_pull_sample_f(inlet, fbuf.as_mut_ptr(), -1, 0.1, &mut ec),
+                0.0
+            );
+            assert_eq!(ec, LSL_ARGUMENT_ERROR);
+
+            let mut sbuf = [std::ptr::null_mut::<c_char>(); 2];
+            assert_eq!(
+                lsl_pull_sample_str(inlet, sbuf.as_mut_ptr(), 2, 0.1, &mut ec),
+                0.0
+            );
+            assert_eq!(ec, LSL_ARGUMENT_ERROR);
+
+            let mut blens = [0u32; 2];
+            assert_eq!(
+                lsl_pull_sample_buf(
+                    inlet,
+                    sbuf.as_mut_ptr(),
+                    blens.as_mut_ptr(),
+                    2,
+                    0.1,
+                    &mut ec
+                ),
+                0.0
+            );
+            assert_eq!(ec, LSL_ARGUMENT_ERROR);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_take_gaps_paginates_without_dropping_overflow_gaps() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiTakeGapsPage\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capitakegapspage\0".as_ptr() as *const c_char,
+            );
+            let outlet = lsl_create_outlet(info, 0, 360);
+            let full = lsl_get_info(outlet);
+            // Buffer of 2 samples (flags = 1 = transp_bufsize_samples).
+            let inlet = lsl_create_inlet_ex(full, 2, 0, 0, 1);
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 2.0), 1);
+
+            let m = b"x\0".as_ptr() as *const c_char;
+            // Create two distinct finalized drop gaps.
+            for burst in 0..2 {
+                for k in 0..6 {
+                    let ts = 100.0 + burst as f64 * 10.0 + k as f64;
+                    assert_eq!(lsl_push_sample_strt(outlet, &m, ts), LSL_NO_ERROR);
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                let mut out = [std::ptr::null_mut::<c_char>(); 1];
+                let _ = lsl_pull_sample_str(inlet, out.as_mut_ptr(), 1, 1.0, &mut ec);
+                if !out[0].is_null() {
+                    lsl_destroy_string(out[0]);
+                }
+                // Drain second buffered sample so next burst starts a new gap.
+                let _ = lsl_pull_sample_str(inlet, out.as_mut_ptr(), 1, 0.1, &mut ec);
+                if !out[0].is_null() {
+                    lsl_destroy_string(out[0]);
+                }
+            }
+
+            let total = labstream_inlet_gaps(inlet, std::ptr::null_mut(), 0);
+            assert!(
+                total >= 2,
+                "expected at least 2 finalized gaps, got {total}"
+            );
+
+            let mut drained = Vec::new();
+            let mut single = labstream_gap {
+                start: 0.0,
+                end: 0.0,
+                count: 0,
+                kind: 0,
+            };
+            loop {
+                let n = labstream_inlet_take_gaps(inlet, &mut single, 1);
+                if n == 0 {
+                    break;
+                }
+                assert_eq!(n, 1);
+                drained.push(single);
+            }
+            assert_eq!(drained.len(), total as usize);
+
+            lsl_destroy_inlet(inlet);
+            lsl_destroy_streaminfo(full);
+            lsl_destroy_outlet(outlet);
+            lsl_destroy_streaminfo(info);
+        }
+    }
+
+    #[test]
+    fn capi_create_outlet_ex_caps_buffer_and_rejects_conflicting_flags() {
+        unsafe {
+            let info = lsl_create_streaminfo(
+                b"CapiOutletCap\0".as_ptr() as *const c_char,
+                b"Markers\0".as_ptr() as *const c_char,
+                1,
+                LSL_IRREGULAR_RATE,
+                Format::String as c_int,
+                b"capioutletcap\0".as_ptr() as *const c_char,
+            );
+            // Conflicting transp_bufsize_samples (1) | transp_bufsize_thousandths (2) -> null.
+            assert!(lsl_create_outlet_ex(info, 0, 10, 1 | 2).is_null());
+            assert!(lsl_create_inlet_ex(info, 10, 0, 0, 1 | 2).is_null());
+
+            // Cap outlet send buffer to 4 samples via transp_bufsize_samples (1).
+            let outlet = lsl_create_outlet_ex(info, 0, 4, 1);
+            assert!(!outlet.is_null());
+            let full = lsl_get_info(outlet);
+            let inlet = lsl_create_inlet_ex(full, 1000, 0, 0, 1);
+            let mut ec = -99;
+            lsl_open_stream(inlet, 2.0, &mut ec);
+            assert_eq!(ec, LSL_NO_ERROR);
+            assert_eq!(lsl_wait_for_consumers(outlet, 2.0), 1);
+
+            let mut ch = labstream_consumer_health {
+                id: 0,
+                fill: 0,
+                capacity: 0,
+                dropped: 0,
+            };
+            let n = labstream_outlet_consumers(outlet, &mut ch, 1);
+            assert_eq!(n, 1);
+            assert_eq!(ch.capacity, 4);
 
             lsl_destroy_inlet(inlet);
             lsl_destroy_streaminfo(full);

@@ -23,6 +23,22 @@ use std::time::{Duration, Instant};
 /// decides which side converts. SPEC.md 5.2.
 const ENDIAN_PERFORMANCE: f64 = 1000.0;
 
+/// Configuration options for [`Outlet::new_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct OutletOptions {
+    /// Preferred outgoing chunk size in samples (`0` means no split unless the
+    /// consumer asks for one).
+    pub chunk_size: usize,
+    /// Upper cap on each consumer's send queue in samples (`0` means use the
+    /// consumer's requested buffer length).
+    pub max_buffered_samples: usize,
+    /// Write every sample synchronously to each consumer before push returns
+    /// (`transp_sync_blocking`).
+    pub sync_mode: bool,
+    /// Optional `resume/1` history limits (`None` uses the active config).
+    pub history_limits: Option<crate::history::HistoryLimits>,
+}
+
 struct Shared {
     info: Mutex<StreamInfo>,
     /// One queue per connected consumer. SPEC.md 8.8.
@@ -31,6 +47,10 @@ struct Shared {
     sync: Mutex<SyncSet>,
     /// True when this outlet writes each sample before the push returns.
     sync_mode: bool,
+    /// Upper cap on each consumer's send queue in samples (`0` = uncapped).
+    max_buffered_samples: usize,
+    /// Preferred outgoing chunk size in samples (`0` = no outlet split).
+    chunk_size: usize,
     stop: Mutex<bool>,
     /// The random value that identifies this run of the outlet for the
     /// `resume` feature. `docs/extensions.md`, negotiation rule 2.
@@ -100,7 +120,7 @@ impl Outlet {
     /// The call binds a TCP port for the data and a UDP port for discovery and
     /// time probes, then starts one thread for each.
     pub fn new(info: StreamInfo) -> std::io::Result<Self> {
-        Outlet::with_flags(info, false, config::get().history_limits())
+        Outlet::new_with_options(info, OutletOptions::default())
     }
 
     /// Publish a stream with explicit `resume` history and disk-spool limits
@@ -109,7 +129,33 @@ impl Outlet {
         info: StreamInfo,
         limits: crate::history::HistoryLimits,
     ) -> std::io::Result<Self> {
-        Outlet::with_flags(info, false, limits)
+        Outlet::new_with_options(
+            info,
+            OutletOptions {
+                history_limits: Some(limits),
+                ..OutletOptions::default()
+            },
+        )
+    }
+
+    /// Publish a stream with explicit buffer cap, chunk size, blocking mode,
+    /// and history limits.
+    pub fn new_with_options(info: StreamInfo, opts: OutletOptions) -> std::io::Result<Self> {
+        if opts.sync_mode && info.format == labstream_wire::Format::String {
+            return Err(std::io::Error::other(
+                "Synchronous (zero-copy) mode is not supported for string-format streams",
+            ));
+        }
+        let limits = opts
+            .history_limits
+            .unwrap_or_else(|| config::get().history_limits());
+        Outlet::with_options(
+            info,
+            opts.sync_mode,
+            opts.max_buffered_samples,
+            opts.chunk_size,
+            limits,
+        )
     }
 
     /// Publish a stream that writes each sample before the push returns.
@@ -127,17 +173,20 @@ impl Outlet {
     /// A stream of strings has no fixed width, and liblsl refuses it here
     /// (`src/stream_outlet_impl.cpp:34-38`).
     pub fn new_blocking(info: StreamInfo) -> std::io::Result<Self> {
-        if info.format == labstream_wire::Format::String {
-            return Err(std::io::Error::other(
-                "Synchronous (zero-copy) mode is not supported for string-format streams",
-            ));
-        }
-        Outlet::with_flags(info, true, config::get().history_limits())
+        Outlet::new_with_options(
+            info,
+            OutletOptions {
+                sync_mode: true,
+                ..OutletOptions::default()
+            },
+        )
     }
 
-    fn with_flags(
+    fn with_options(
         mut info: StreamInfo,
         sync_mode: bool,
+        max_buffered_samples: usize,
+        chunk_size: usize,
         limits: crate::history::HistoryLimits,
     ) -> std::io::Result<Self> {
         let cfg = config::get();
@@ -195,6 +244,8 @@ impl Outlet {
             fanout: Fanout::with_rate(info.nominal_srate, limits),
             sync: Mutex::new(SyncSet::default()),
             sync_mode,
+            max_buffered_samples,
+            chunk_size,
             stop: Mutex::new(false),
             epoch: {
                 let b = crate::random_bytes();
@@ -956,6 +1007,18 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
     let mut resume_fresh_for_shm = false;
     let queue_follows =
         !shared.sync_mode && accepted.max_buffer_length > 0 && accepted.codec_order().is_some();
+    let consumer_buf = {
+        let req_buf = accepted.max_buffer_length.max(0) as usize;
+        if shared.max_buffered_samples > 0 {
+            if req_buf > 0 {
+                req_buf.min(shared.max_buffered_samples).max(1)
+            } else {
+                shared.max_buffered_samples
+            }
+        } else {
+            req_buf.max(1)
+        }
+    };
     let allow_resume = queue_follows && !decimating;
 
     // Check `shm/1` eligibility up front so fresh connections can negotiate
@@ -988,10 +1051,9 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
                     );
                     resume_fresh_for_shm = true;
                 } else {
-                    let (queue, n) = shared.fanout.add_resumable_with_peer(
-                        accepted.max_buffer_length.max(1) as usize,
-                        peer_label.clone(),
-                    );
+                    let (queue, n) = shared
+                        .fanout
+                        .add_resumable_with_peer(consumer_buf, peer_label.clone());
                     a.push(
                         features::ResumeParam {
                             epoch: shared.epoch,
@@ -1038,11 +1100,7 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
     // (`docs/extensions.md`, section `shm`).
     let mut shm_writer: Option<Arc<crate::shm::ShmWriter>> = None;
     if let (true, true, Some(a)) = (wants_shm, resumed.is_none(), answered.as_mut()) {
-        if let Ok(writer) = crate::shm::ShmWriter::create(
-            info.format,
-            out_channels,
-            accepted.max_buffer_length.max(1) as usize,
-        ) {
+        if let Ok(writer) = crate::shm::ShmWriter::create(info.format, out_channels, consumer_buf) {
             a.push(features::ShmParam { id: writer.id() }.token());
             if trace {
                 eprintln!("TRACE shm: offered segment {:016x}", writer.id());
@@ -1260,7 +1318,7 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
         None if resume_fresh_for_shm => {
             let (queue, n) = shared
                 .fanout
-                .add_resumable_with_peer(accepted.max_buffer_length.max(1) as usize, peer_label);
+                .add_resumable_with_peer(consumer_buf, peer_label);
             (
                 Registered {
                     fanout: &shared.fanout,
@@ -1277,7 +1335,7 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
                 fanout: &shared.fanout,
                 queue: shared
                     .fanout
-                    .add_resumable_with_peer(accepted.max_buffer_length.max(1) as usize, peer_label)
+                    .add_resumable_with_peer(consumer_buf, peer_label)
                     .0,
             },
             None,
@@ -1285,19 +1343,19 @@ fn serve_client(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<(
         None => (
             Registered {
                 fanout: &shared.fanout,
-                queue: shared
-                    .fanout
-                    .add_with_peer(accepted.max_buffer_length.max(1) as usize, peer_label),
+                queue: shared.fanout.add_with_peer(consumer_buf, peer_label),
             },
             None,
         ),
     };
 
     // A chunk decides when one write happens. It is not a wire unit. SPEC.md 9.
-    // A value of zero means no limit (`src/tcp_server.cpp:749-753`). This
-    // outlet has no chunk size of its own.
+    // `src/tcp_server.cpp:749-753` uses the consumer's chunk size, then the
+    // outlet's chunk size, and falls back to no split.
     let max_chunk = if accepted.max_chunk_length > 0 {
         accepted.max_chunk_length as usize
+    } else if shared.chunk_size > 0 {
+        shared.chunk_size
     } else {
         usize::MAX
     };
@@ -2480,5 +2538,25 @@ mod tests {
         if let Ok(v6_udp) = bind_udp_socket(V6, uport) {
             assert_eq!(v6_udp.local_addr().unwrap().port(), uport);
         }
+    }
+
+    #[test]
+    fn outlet_options_caps_consumer_queue_capacity_to_max_buffered_samples() {
+        let info = StreamInfo::new("CapTest", "Markers", 1, Format::String, 0.0);
+        let outlet = Outlet::new_with_options(
+            info,
+            OutletOptions {
+                max_buffered_samples: 4,
+                chunk_size: 2,
+                ..OutletOptions::default()
+            },
+        )
+        .expect("outlet");
+        let _inlet = crate::Inlet::open_with_buffer(outlet.info(), Duration::from_secs(2), 1000)
+            .expect("inlet");
+        assert!(outlet.wait_for_consumers(Duration::from_secs(2)));
+        let h = outlet.health();
+        assert_eq!(h.consumers.len(), 1);
+        assert_eq!(h.consumers[0].capacity, 4);
     }
 }

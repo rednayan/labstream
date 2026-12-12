@@ -76,6 +76,8 @@ pub struct ClockState {
     have: AtomicBool,
     /// Set when the connection reset. The post-processor clears it.
     reset: AtomicBool,
+    /// Set when the clock offset reset. `Inlet::was_clock_reset` clears it.
+    user_reset: AtomicBool,
     /// Tells the thread to stop.
     stop: AtomicBool,
     /// True while a probe thread runs. A wait for an offset ends when no
@@ -107,6 +109,7 @@ impl Default for ClockState {
             remote_time_bits: AtomicU64::new(NO_VALUE),
             have: AtomicBool::new(false),
             reset: AtomicBool::new(false),
+            user_reset: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             alive: AtomicBool::new(false),
             updates: AtomicU64::new(0),
@@ -211,6 +214,16 @@ impl ClockState {
         self.reset.store(true, Ordering::SeqCst);
     }
 
+    /// True when the clock offset reset since the last call, clearing the flag.
+    pub fn take_user_reset(&self) -> bool {
+        self.user_reset.swap(false, Ordering::SeqCst)
+    }
+
+    /// Current target/reset epoch counter.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
     /// Forget the offset after the inlet attached to a new source.
     ///
     /// The old offset describes a process that has gone. The reset flag goes
@@ -221,6 +234,7 @@ impl ClockState {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         if self.offset().is_some() {
             self.reset.store(true, Ordering::SeqCst);
+            self.user_reset.store(true, Ordering::SeqCst);
         }
         self.offset_bits.store(NO_VALUE, Ordering::SeqCst);
         self.uncertainty_bits.store(NO_VALUE, Ordering::SeqCst);
@@ -461,22 +475,36 @@ pub struct LiveSource {
     waited_out: bool,
     /// The most recent offset that this source gave.
     last: f64,
+    /// Epoch observed when `last` was cached.
+    last_epoch: u64,
 }
 
 impl LiveSource {
     /// Build a source for a stream with the given nominal rate.
     pub fn new(state: Arc<ClockState>, srate: f64) -> Self {
+        let last_epoch = state.epoch();
         LiveSource {
             state,
             srate,
             waited_out: false,
             last: 0.0,
+            last_epoch,
+        }
+    }
+
+    fn sync_epoch(&mut self) {
+        let ep = self.state.epoch();
+        if ep != self.last_epoch {
+            self.last_epoch = ep;
+            self.last = 0.0;
+            self.waited_out = false;
         }
     }
 }
 
 impl OffsetSource for LiveSource {
     fn correction(&mut self) -> f64 {
+        self.sync_epoch();
         // Before the first burst finishes there is no measurement. liblsl
         // waits up to 5 s for it (`src/stream_inlet_impl.h:44`,
         // `src/time_receiver.cpp:57-76`). Without the wait, the first
@@ -493,7 +521,8 @@ impl OffsetSource for LiveSource {
                 return v;
             }
             // liblsl raises `timeout_error` here. This source gives the last
-            // value and does not wait again, so the samples continue to flow.
+            // value (zero after a reset) and does not wait again, so samples
+            // continue to flow.
             self.waited_out = true;
             if std::env::var_os("LSL_TRACE_CLOCK").is_some() {
                 eprintln!("TRACE clock: no offset arrived, the timestamps stay uncorrected");
@@ -503,6 +532,7 @@ impl OffsetSource for LiveSource {
     }
 
     fn smooth_correction(&mut self, remote_ts: f64) -> f64 {
+        self.sync_epoch();
         if let Some(v) = self.state.smooth_offset_at(remote_ts) {
             self.waited_out = false;
             self.last = v;
@@ -526,8 +556,15 @@ impl OffsetSource for LiveSource {
 
     fn was_reset(&mut self) -> bool {
         // A reset clears the offset. The next call to `correction` then waits
-        // again, because a received value set `waited_out` to false.
-        self.state.reset.swap(false, Ordering::SeqCst)
+        // again, because a reset clears `waited_out` and `last`.
+        if self.state.reset.swap(false, Ordering::SeqCst) {
+            self.sync_epoch();
+            self.waited_out = false;
+            self.last = 0.0;
+            true
+        } else {
+            false
+        }
     }
 
     fn clock(&mut self) -> f64 {
@@ -673,5 +710,25 @@ mod tests {
         // Stale epoch from before reset is rejected.
         assert!(!s.publish_if_epoch(ep0, 11.0, 9.9, 0.001));
         assert_eq!(s.offset(), None);
+    }
+
+    #[test]
+    fn user_reset_clears_on_read_and_live_source_does_not_return_stale_offset_after_reset() {
+        let s = Arc::new(ClockState::default());
+        assert!(!s.take_user_reset());
+        s.reset_offset();
+        assert!(!s.take_user_reset(), "reset before any value must not fire");
+
+        s.publish(4.25, 0.001);
+        let mut src = LiveSource::new(Arc::clone(&s), 100.0);
+        assert_eq!(src.correction(), 4.25);
+
+        s.reset_offset();
+        assert!(s.take_user_reset());
+        assert!(!s.take_user_reset(), "second read must clear flag");
+
+        // With no running probe thread, correction() returns 0.0 instead of stale 4.25.
+        assert_eq!(src.correction(), 0.0);
+        assert_eq!(src.smooth_correction(10.0), 0.0);
     }
 }

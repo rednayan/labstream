@@ -725,6 +725,8 @@ struct ConnState {
     resent: AtomicU64,
     /// Recorded `GapKind::Lost` intervals from `seq/1`, `dgram/1`, and `shm/1`.
     gaps: Arc<Mutex<GapTracker>>,
+    /// Unshifted finalized gaps stashed when `take_gaps_up_to` returns a subset.
+    pending_gaps: Mutex<VecDeque<Gap>>,
     /// Lock-free latency probe updated once per delivered batch.
     latency: Arc<LatencyProbe>,
 }
@@ -880,6 +882,7 @@ impl Inlet {
             resumed: AtomicBool::new(resume.is_some()),
             resent: AtomicU64::new(0),
             gaps: Arc::new(Mutex::new(GapTracker::new())),
+            pending_gaps: Mutex::new(VecDeque::new()),
             latency: Arc::new(LatencyProbe::default()),
         });
 
@@ -911,6 +914,9 @@ impl Inlet {
             });
         }
 
+        let mut post = PostProcessor::new();
+        post.set_halftime(config::get().smoothing_halftime as f64);
+
         Ok(Inlet {
             queue,
             reader_done,
@@ -920,7 +926,7 @@ impl Inlet {
             clock,
             // No stage runs until a caller asks for one. liblsl uses the same
             // default (`include/lsl/common.h:103`).
-            post: PostProcessor::new(),
+            post,
             post_options: 0,
             device_delay_explicit: false,
             skip_scratch: Vec::new(),
@@ -965,6 +971,23 @@ impl Inlet {
     /// The device delay (in seconds) currently configured on the post-processor.
     pub fn device_delay(&self) -> f64 {
         self.post.device_delay()
+    }
+
+    /// Override the half-time (in seconds) of the dejitter smoothing filter
+    /// (`src/time_postprocessor.h:63`).
+    pub fn set_smoothing_halftime(&mut self, halftime: f32) {
+        self.post.set_halftime(halftime as f64);
+    }
+
+    /// Return the configured smoothing half-time in seconds.
+    pub fn smoothing_halftime(&self) -> f32 {
+        self.post.halftime() as f32
+    }
+
+    /// True when the clock offset reset since the last call, clearing the flag
+    /// (`src/time_receiver.cpp:79-84`).
+    pub fn was_clock_reset(&self) -> bool {
+        self.clock.take_user_reset()
     }
 
     /// Apply every stage: clock sync, then jitter removal, then the clamp.
@@ -1739,6 +1762,7 @@ impl Inlet {
             }
         };
         let gap_count = self.conn.gaps.lock().unwrap().len()
+            + self.conn.pending_gaps.lock().unwrap().len()
             + self.queue.drop_gap_count()
             + self.conn.shm_drop_gaps.lock().unwrap().len()
             + pending_shm_drop;
@@ -1767,7 +1791,15 @@ impl Inlet {
     /// Includes both network/outlet losses (`GapKind::Lost`) and local buffer
     /// overflows (`GapKind::Dropped`).
     pub fn gaps(&self) -> Vec<Gap> {
-        let mut out = self.conn.gaps.lock().unwrap().snapshot(0.0);
+        let mut out: Vec<Gap> = self
+            .conn
+            .pending_gaps
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        out.extend(self.conn.gaps.lock().unwrap().snapshot(0.0));
         out.extend(self.queue.drop_gaps(0.0));
         out.extend(self.conn.shm_drop_gaps.lock().unwrap().iter().copied());
         if let Some(r) = self.conn.shm.lock().unwrap().as_ref() {
@@ -1793,18 +1825,38 @@ impl Inlet {
         out
     }
 
-    /// Drain and return every finalized gap recorded since the last call,
-    /// sorted by start timestamp.
-    pub fn take_gaps(&self) -> Vec<Gap> {
-        let mut out = self.conn.gaps.lock().unwrap().take(0.0);
-        out.extend(self.queue.take_drop_gaps(0.0));
-        out.extend(self.conn.shm_drop_gaps.lock().unwrap().drain(..));
-        for g in &mut out {
+    /// Drain and return up to `max` finalized gaps recorded since the last
+    /// call, sorted by start timestamp. Excess gaps remain queued for the next
+    /// call.
+    pub fn take_gaps_up_to(&self, max: usize) -> Vec<Gap> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let mut raw: Vec<Gap> = self.conn.pending_gaps.lock().unwrap().drain(..).collect();
+        raw.extend(self.conn.gaps.lock().unwrap().take(0.0));
+        raw.extend(self.queue.take_drop_gaps(0.0));
+        raw.extend(self.conn.shm_drop_gaps.lock().unwrap().drain(..));
+        raw.sort_by(|a, b| a.start.total_cmp(&b.start));
+        if raw.len() > max {
+            let mut stashed = self.conn.pending_gaps.lock().unwrap();
+            for g in raw.drain(max..) {
+                if stashed.len() >= MAX_GAPS {
+                    stashed.pop_front();
+                }
+                stashed.push_back(g);
+            }
+        }
+        for g in &mut raw {
             g.start = self.adjust_raw_timestamp(g.start);
             g.end = self.adjust_raw_timestamp(g.end);
         }
-        out.sort_by(|a, b| a.start.total_cmp(&b.start));
-        out
+        raw
+    }
+
+    /// Drain and return every finalized gap recorded since the last call,
+    /// sorted by start timestamp.
+    pub fn take_gaps(&self) -> Vec<Gap> {
+        self.take_gaps_up_to(usize::MAX)
     }
 }
 
